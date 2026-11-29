@@ -194,6 +194,10 @@ fn incompatible_backend_revision_is_rejected_before_conversion() {
         "backend_revision_mismatch"
     );
     assert!(manifest["result"]["exit_code"].is_null());
+    assert_eq!(
+        fs::read_to_string(stdout_path(&work_dir)).expect("version probe stdout should be logged"),
+        "relinker deadbeef\n"
+    );
 }
 
 #[test]

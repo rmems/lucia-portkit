@@ -138,6 +138,8 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
                     reported_revision = Some(reported);
                 }
                 Some(reported) => {
+                    stdout_bytes = version_output.stdout.clone();
+                    stderr_bytes = version_output.stderr.clone();
                     reported_revision = Some(reported.clone());
                     failure_kind = Some("backend_revision_mismatch".to_owned());
                     message = Some(format!(
@@ -146,6 +148,8 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
                     ));
                 }
                 None => {
+                    stdout_bytes = version_output.stdout.clone();
+                    stderr_bytes = version_output.stderr.clone();
                     failure_kind = Some("backend_version_unrecognized".to_owned());
                     message = Some(
                         "backend --version output did not have the expected 'relinker <revision>' form"
@@ -155,6 +159,8 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
             }
         }
         Ok(version_output) => {
+            stdout_bytes = version_output.stdout.clone();
+            stderr_bytes = version_output.stderr.clone();
             failure_kind = Some("backend_version_check_failed".to_owned());
             message = Some(format!(
                 "backend --version exited with code {}: {}",
