@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+
+fn main() {
+    process::exit(run());
+}
+
+fn run() -> i32 {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+
+    if args.iter().any(|argument| argument == "--version") {
+        if env::var_os("LUCIA_STUB_FAIL_VERSION").is_some() {
+            eprintln!("stub backend version failure");
+            return 3;
+        }
+        let version = env::var("LUCIA_STUB_VERSION").unwrap_or_else(|_| "v0.1.5".to_owned());
+        println!("relinker {version}");
+        return 0;
+    }
+
+    if env::var_os("LUCIA_STUB_FAIL_CONVERSION").is_some() {
+        eprintln!("stub backend conversion failure");
+        return 2;
+    }
+
+    if env::var_os("LUCIA_STUB_OMIT_OUTPUT").is_none() {
+        let Some(output) = args.last().map(PathBuf::from) else {
+            eprintln!("stub backend missing output argument");
+            return 1;
+        };
+        if let Err(error) = fs::write(&output, b"lucia stub converted artifact\n") {
+            eprintln!(
+                "stub backend failed to write output '{}': {error}",
+                output.display()
+            );
+            return 2;
+        }
+    }
+
+    println!("Conversion complete");
+    0
+}
