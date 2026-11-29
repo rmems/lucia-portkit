@@ -5,15 +5,12 @@ use crate::evidence::{
     summarize_output, unix_seconds, write_new_file,
 };
 use crate::launch_logs::collect_log_diagnostics;
-use process_wrap::std::{ChildWrapper, CommandWrap};
-#[cfg(windows)]
-use process_wrap::std::{JobObject, KillOnDrop};
+use crate::process::{ProcessCaptureConfig, ProcessCaptureOutcome, run_process_capture};
 use serde::Serialize;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
-use std::thread;
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LAUNCH_TIMEOUT_SECONDS: u64 = 30;
@@ -89,17 +86,24 @@ enum CaptureOutcome {
     Completed { status: ExitStatus },
     Timeout { status: Option<ExitStatus> },
     LaunchFailed { error: io::Error },
+    WaitFailed { error: io::Error },
 }
 
 pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
     let (prepared, stdout_log, stderr_log) = prepare_launch(options)?;
     let started = Instant::now();
-    let capture = run_capture(
-        &prepared.artifact_path,
-        Duration::from_secs(options.timeout_seconds),
+    let capture = match run_process_capture(ProcessCaptureConfig {
+        program: &prepared.artifact_path,
+        args: &[],
+        timeout: Duration::from_secs(options.timeout_seconds),
         stdout_log,
         stderr_log,
-    );
+    }) {
+        ProcessCaptureOutcome::Completed { status } => CaptureOutcome::Completed { status },
+        ProcessCaptureOutcome::Timeout { status } => CaptureOutcome::Timeout { status },
+        ProcessCaptureOutcome::SpawnFailed { error } => CaptureOutcome::LaunchFailed { error },
+        ProcessCaptureOutcome::WaitFailed { error } => CaptureOutcome::WaitFailed { error },
+    };
     let elapsed_ms = elapsed_millis(started.elapsed());
 
     let mut assessment = assess_capture(capture, options.timeout_seconds);
@@ -324,6 +328,17 @@ fn assess_capture(capture: CaptureOutcome, timeout_seconds: u64) -> LaunchAssess
             success: false,
             elapsed_ms: 0,
         },
+        CaptureOutcome::WaitFailed { error } => LaunchAssessment {
+            outcome: "wait_failure",
+            failure_kind: Some("wait_failed".to_owned()),
+            message: Some(format!(
+                "artifact launched, but failed while waiting for it to exit: {error}"
+            )),
+            exit_code: None,
+            timed_out: false,
+            success: false,
+            elapsed_ms: 0,
+        },
     }
 }
 
@@ -381,49 +396,6 @@ fn apply_integrity_assessment(
             ));
         }
     }
-}
-
-fn run_capture(
-    program: &Path,
-    timeout: Duration,
-    stdout_log: fs::File,
-    stderr_log: fs::File,
-) -> CaptureOutcome {
-    let mut command = CommandWrap::with_new(program, |command| {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_log))
-            .stderr(Stdio::from(stderr_log));
-    });
-    #[cfg(windows)]
-    command.wrap(JobObject).wrap(KillOnDrop);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return CaptureOutcome::LaunchFailed { error },
-    };
-
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return CaptureOutcome::Completed { status },
-            Ok(None) => {}
-            Err(error) => {
-                terminate_process_tree(child.as_mut());
-                let _ = child.wait();
-                return CaptureOutcome::LaunchFailed { error };
-            }
-        }
-        if started.elapsed() >= timeout {
-            terminate_process_tree(child.as_mut());
-            let status = child.wait().ok();
-            return CaptureOutcome::Timeout { status };
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-}
-
-fn terminate_process_tree(child: &mut dyn ChildWrapper) {
-    let _ = child.start_kill();
 }
 
 fn prepare_artifact_path(artifact: &Path) -> Result<PathBuf, String> {

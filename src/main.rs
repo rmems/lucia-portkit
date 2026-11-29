@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lucia_portkit::convert::{ConversionOutcome, ConvertOptions, convert};
+use lucia_portkit::convert::{
+    ConversionOutcome, ConvertOptions, DEFAULT_CONVERSION_TIMEOUT_SECONDS,
+    DEFAULT_VERSION_TIMEOUT_SECONDS, convert,
+};
 use lucia_portkit::launch::{DEFAULT_LAUNCH_TIMEOUT_SECONDS, LaunchOptions, LaunchOutcome, launch};
 use lucia_portkit::validate::validate_paths;
 use std::env;
@@ -10,7 +13,7 @@ use std::process;
 
 const USAGE: &str = "Usage:
   lucia-portkit validate --input <INPUT> --work-dir <DIR>
-  lucia-portkit convert --input <INPUT> --work-dir <DIR> --backend <RELINKER> --backend-revision <REV> [--stub-backend]
+  lucia-portkit convert --input <INPUT> --work-dir <DIR> --backend <RELINKER> --backend-revision <REV> [--stub-backend] [--version-timeout-seconds <N>] [--conversion-timeout-seconds <N>]
   lucia-portkit launch --artifact <EXE> --work-dir <DIR> [--timeout-seconds <N>] [--expect-stdout <TEXT>]
   lucia-portkit --help
 
@@ -204,51 +207,136 @@ fn parse_validate_args(args: &mut impl Iterator<Item = OsString>) -> Result<Pars
     Ok(ParseOutcome::Validate { input, work_dir })
 }
 
-fn parse_convert_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseOutcome, String> {
-    let mut input = None;
-    let mut work_dir = None;
-    let mut backend = None;
-    let mut backend_revision = None;
-    let mut stub_backend = false;
+enum ConvertArgument {
+    Input(OsString),
+    WorkDir(OsString),
+    Backend(OsString),
+    BackendRevision(String),
+    StubBackend,
+    VersionTimeout(u64),
+    ConversionTimeout(u64),
+    Help,
+}
 
-    while let Some(argument) = args.next() {
-        if argument == "--input" {
-            input = Some(PathBuf::from(take_value(args, "--input")?));
-        } else if let Some(value) = inline_value(&argument, "--input") {
-            input = Some(PathBuf::from(value));
-        } else if argument == "--work-dir" {
-            work_dir = Some(PathBuf::from(take_value(args, "--work-dir")?));
-        } else if let Some(value) = inline_value(&argument, "--work-dir") {
-            work_dir = Some(PathBuf::from(value));
-        } else if argument == "--backend" {
-            backend = Some(PathBuf::from(take_value(args, "--backend")?));
-        } else if let Some(value) = inline_value(&argument, "--backend") {
-            backend = Some(PathBuf::from(value));
-        } else if argument == "--backend-revision" {
-            backend_revision = Some(
-                take_value(args, "--backend-revision")?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        } else if let Some(value) = inline_value(&argument, "--backend-revision") {
-            backend_revision = Some(value.to_string_lossy().into_owned());
-        } else if argument == "--stub-backend" {
-            stub_backend = true;
-        } else if argument == "--help" || argument == "-h" {
-            return Ok(ParseOutcome::Help);
-        } else {
-            return Err(format!(
-                "unexpected argument '{}'",
-                argument.to_string_lossy()
-            ));
+struct ConvertParseState {
+    input: Option<PathBuf>,
+    work_dir: Option<PathBuf>,
+    backend: Option<PathBuf>,
+    backend_revision: Option<String>,
+    stub_backend: bool,
+    version_timeout_seconds: u64,
+    conversion_timeout_seconds: u64,
+}
+
+impl ConvertParseState {
+    fn new() -> Self {
+        Self {
+            input: None,
+            work_dir: None,
+            backend: None,
+            backend_revision: None,
+            stub_backend: false,
+            version_timeout_seconds: DEFAULT_VERSION_TIMEOUT_SECONDS,
+            conversion_timeout_seconds: DEFAULT_CONVERSION_TIMEOUT_SECONDS,
         }
     }
 
-    let input = input.ok_or_else(|| "missing required --input <INPUT>".to_owned())?;
-    let work_dir = work_dir.ok_or_else(|| "missing required --work-dir <DIR>".to_owned())?;
-    let backend = backend.ok_or_else(|| "missing required --backend <RELINKER>".to_owned())?;
-    let backend_revision =
-        backend_revision.ok_or_else(|| "missing required --backend-revision <REV>".to_owned())?;
+    fn apply(&mut self, argument: ConvertArgument) -> bool {
+        match argument {
+            ConvertArgument::Input(value) => self.input = Some(PathBuf::from(value)),
+            ConvertArgument::WorkDir(value) => self.work_dir = Some(PathBuf::from(value)),
+            ConvertArgument::Backend(value) => self.backend = Some(PathBuf::from(value)),
+            ConvertArgument::BackendRevision(value) => self.backend_revision = Some(value),
+            ConvertArgument::StubBackend => self.stub_backend = true,
+            ConvertArgument::VersionTimeout(value) => self.version_timeout_seconds = value,
+            ConvertArgument::ConversionTimeout(value) => self.conversion_timeout_seconds = value,
+            ConvertArgument::Help => return true,
+        }
+        false
+    }
+}
+
+fn parse_convert_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseOutcome, String> {
+    let mut state = ConvertParseState::new();
+    while let Some(argument) = args.next() {
+        if state.apply(parse_convert_argument(args, &argument)?) {
+            return Ok(ParseOutcome::Help);
+        }
+    }
+    build_convert_outcome(state)
+}
+
+fn parse_convert_argument(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+) -> Result<ConvertArgument, String> {
+    if let Some(parsed) = parse_convert_path_argument(args, argument)? {
+        return Ok(parsed);
+    }
+    if let Some(parsed) = parse_convert_value_argument(args, argument)? {
+        return Ok(parsed);
+    }
+    if argument == "--stub-backend" {
+        return Ok(ConvertArgument::StubBackend);
+    }
+    if argument == "--help" || argument == "-h" {
+        return Ok(ConvertArgument::Help);
+    }
+    Err(format!(
+        "unexpected argument '{}'",
+        argument.to_string_lossy()
+    ))
+}
+
+fn parse_convert_path_argument(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+) -> Result<Option<ConvertArgument>, String> {
+    if let Some(value) = option_value(args, argument, "--input")? {
+        return Ok(Some(ConvertArgument::Input(value)));
+    }
+    if let Some(value) = option_value(args, argument, "--work-dir")? {
+        return Ok(Some(ConvertArgument::WorkDir(value)));
+    }
+    if let Some(value) = option_value(args, argument, "--backend")? {
+        return Ok(Some(ConvertArgument::Backend(value)));
+    }
+    Ok(None)
+}
+
+fn parse_convert_value_argument(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+) -> Result<Option<ConvertArgument>, String> {
+    if let Some(value) = option_value(args, argument, "--backend-revision")? {
+        return Ok(Some(ConvertArgument::BackendRevision(
+            value.to_string_lossy().into_owned(),
+        )));
+    }
+    if let Some(value) = option_value(args, argument, "--version-timeout-seconds")? {
+        return parse_timeout(&value, "--version-timeout-seconds")
+            .map(|timeout| Some(ConvertArgument::VersionTimeout(timeout)));
+    }
+    if let Some(value) = option_value(args, argument, "--conversion-timeout-seconds")? {
+        return parse_timeout(&value, "--conversion-timeout-seconds")
+            .map(|timeout| Some(ConvertArgument::ConversionTimeout(timeout)));
+    }
+    Ok(None)
+}
+
+fn build_convert_outcome(state: ConvertParseState) -> Result<ParseOutcome, String> {
+    let input = state
+        .input
+        .ok_or_else(|| "missing required --input <INPUT>".to_owned())?;
+    let work_dir = state
+        .work_dir
+        .ok_or_else(|| "missing required --work-dir <DIR>".to_owned())?;
+    let backend = state
+        .backend
+        .ok_or_else(|| "missing required --backend <RELINKER>".to_owned())?;
+    let backend_revision = state
+        .backend_revision
+        .ok_or_else(|| "missing required --backend-revision <REV>".to_owned())?;
     if backend_revision.trim().is_empty() {
         return Err("--backend-revision must not be empty".to_owned());
     }
@@ -258,7 +346,9 @@ fn parse_convert_args(args: &mut impl Iterator<Item = OsString>) -> Result<Parse
         work_dir,
         backend,
         backend_revision,
-        stub_backend,
+        stub_backend: state.stub_backend,
+        version_timeout_seconds: state.version_timeout_seconds,
+        conversion_timeout_seconds: state.conversion_timeout_seconds,
     }))
 }
 
@@ -333,7 +423,7 @@ fn parse_other_launch_argument(
     argument: &OsString,
 ) -> Result<LaunchArgument, String> {
     if let Some(value) = option_value(args, argument, "--timeout-seconds")? {
-        return parse_timeout(&value).map(LaunchArgument::Timeout);
+        return parse_timeout(&value, "--timeout-seconds").map(LaunchArgument::Timeout);
     }
     if let Some(value) = option_value(args, argument, "--expect-stdout")? {
         return Ok(LaunchArgument::ExpectedStdout(
@@ -360,14 +450,14 @@ fn option_value(
     Ok(inline_value(argument, flag))
 }
 
-fn parse_timeout(value: &OsString) -> Result<u64, String> {
+fn parse_timeout(value: &OsString, flag: &str) -> Result<u64, String> {
     let timeout = value
         .to_str()
-        .ok_or_else(|| "--timeout-seconds must be a positive integer".to_owned())?
+        .ok_or_else(|| format!("{flag} must be a positive integer"))?
         .parse::<u64>()
-        .map_err(|_| "--timeout-seconds must be a positive integer".to_owned())?;
+        .map_err(|_| format!("{flag} must be a positive integer"))?;
     if timeout == 0 {
-        return Err("--timeout-seconds must be greater than zero".to_owned());
+        return Err(format!("{flag} must be greater than zero"));
     }
     Ok(timeout)
 }
@@ -422,6 +512,9 @@ mod tests {
             OsString::from("--backend-revision"),
             OsString::from("62bd7dd"),
             OsString::from("--stub-backend"),
+            OsString::from("--version-timeout-seconds=7"),
+            OsString::from("--conversion-timeout-seconds"),
+            OsString::from("11"),
         ])
         .expect("convert command should parse");
 
@@ -432,6 +525,8 @@ mod tests {
                 assert_eq!(options.backend, PathBuf::from("backend dir/relinker.exe"));
                 assert_eq!(options.backend_revision, "62bd7dd");
                 assert!(options.stub_backend);
+                assert_eq!(options.version_timeout_seconds, 7);
+                assert_eq!(options.conversion_timeout_seconds, 11);
             }
             _ => panic!("expected convert command"),
         }
