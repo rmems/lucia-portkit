@@ -204,14 +204,36 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
     }
 
     if failure_kind.is_none() {
-        let current_input_hash = sha256_file(&validated.input_path)
-            .map_err(|error| format!("failed to rehash input after conversion: {error}"))?;
-        let current_backend_hash = sha256_file(&backend_path)
-            .map_err(|error| format!("failed to rehash backend after conversion: {error}"))?;
-        if current_input_hash != input_hash {
+        let mut rehash_failure = None;
+        let current_input_hash = match sha256_file(&validated.input_path) {
+            Ok(hash) => Some(hash),
+            Err(error) => {
+                rehash_failure = Some((
+                    "input_rehash_failed",
+                    format!("failed to rehash input after conversion: {error}"),
+                ));
+                None
+            }
+        };
+        let current_backend_hash = match sha256_file(&backend_path) {
+            Ok(hash) => Some(hash),
+            Err(error) => {
+                if rehash_failure.is_none() {
+                    rehash_failure = Some((
+                        "backend_rehash_failed",
+                        format!("failed to rehash backend after conversion: {error}"),
+                    ));
+                }
+                None
+            }
+        };
+        if let Some((kind, rehash_message)) = rehash_failure {
+            failure_kind = Some(kind.to_owned());
+            message = Some(rehash_message);
+        } else if current_input_hash.as_deref() != Some(input_hash.as_str()) {
             failure_kind = Some("input_changed".to_owned());
             message = Some("input file changed while conversion was running".to_owned());
-        } else if current_backend_hash != backend_hash {
+        } else if current_backend_hash.as_deref() != Some(backend_hash.as_str()) {
             failure_kind = Some("backend_changed".to_owned());
             message = Some("backend executable changed while conversion was running".to_owned());
         }

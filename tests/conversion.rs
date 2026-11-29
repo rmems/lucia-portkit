@@ -223,6 +223,32 @@ fn nonzero_backend_exit_is_never_reported_as_success() {
 }
 
 #[test]
+fn input_rehash_failure_is_recorded_with_logs_and_manifest() {
+    let test_dir = TestDir::new("input rehash failure");
+    let input = copy_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+
+    let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_DELETE_INPUT", "1")]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(&output).contains("failed to rehash input"),
+        "unexpected stderr: {}",
+        stderr_text(&output)
+    );
+    assert!(output_path(&work_dir).exists());
+    assert_eq!(
+        fs::read_to_string(stdout_path(&work_dir)).expect("conversion stdout should be logged"),
+        "Conversion complete\n"
+    );
+
+    let manifest = manifest_json(&work_dir);
+    assert_eq!(manifest["result"]["status"], "failure");
+    assert_eq!(manifest["result"]["failure_kind"], "input_rehash_failed");
+    assert_eq!(manifest["result"]["exit_code"], 0);
+}
+
+#[test]
 fn zero_exit_without_output_is_never_reported_as_success() {
     let test_dir = TestDir::new("missing output");
     let input = copy_fixture(&test_dir);

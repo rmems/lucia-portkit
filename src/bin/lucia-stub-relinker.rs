@@ -27,6 +27,17 @@ fn run() -> i32 {
         return 2;
     }
 
+    if env::var_os("LUCIA_STUB_DELETE_INPUT").is_some() && args.len() >= 2 {
+        let input = PathBuf::from(&args[args.len() - 2]);
+        if let Err(error) = fs::remove_file(&input) {
+            eprintln!(
+                "stub backend failed to delete input '{}': {error}",
+                input.display()
+            );
+            return 2;
+        }
+    }
+
     if env::var_os("LUCIA_STUB_OMIT_OUTPUT").is_none() {
         let Some(output) = args.last().map(PathBuf::from) else {
             eprintln!("stub backend missing output argument");
