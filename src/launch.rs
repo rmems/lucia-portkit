@@ -6,7 +6,7 @@ use crate::evidence::{
 };
 use serde::Serialize;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
@@ -160,25 +160,13 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
         }
     }
 
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    let mut log_read_failure = None;
-    match fs::read(&stdout_path) {
-        Ok(contents) => stdout_bytes = contents,
-        Err(error) => {
-            log_read_failure = Some(format!("failed to read launch stdout log: {error}"));
-        }
-    }
-    match fs::read(&stderr_path) {
-        Ok(contents) => stderr_bytes = contents,
-        Err(error) => {
-            if log_read_failure.is_none() {
-                log_read_failure = Some(format!("failed to read launch stderr log: {error}"));
-            }
-        }
-    }
+    let log_diagnostics = collect_log_diagnostics(
+        &stdout_path,
+        &stderr_path,
+        options.expected_stdout.as_deref(),
+    );
 
-    if let Some(log_read_error) = log_read_failure {
+    if let Some(log_read_error) = log_diagnostics.read_error {
         if failure_kind.is_none() {
             failure_kind = Some("log_read_failed".to_owned());
             message = Some(log_read_error);
@@ -189,15 +177,15 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
             message = Some(format!(
                 "artifact exited with code {}: {}",
                 exit_code.map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-                summarize_output(&stderr_bytes, "no stderr output")
+                summarize_output(&log_diagnostics.stderr_prefix, "no stderr output")
             ));
-        } else if let Some(expected_stdout) = &options.expected_stdout
-            && stdout_bytes != expected_stdout.as_bytes()
+        } else if options.expected_stdout.is_some()
+            && log_diagnostics.stdout_matches_expected != Some(true)
         {
             failure_kind = Some("stdout_mismatch".to_owned());
             message = Some(format!(
                 "artifact stdout did not match expected output; first line was '{}'",
-                summarize_output(&stdout_bytes, "no stdout output")
+                summarize_output(&log_diagnostics.stdout_prefix, "no stdout output")
             ));
         }
     }
@@ -268,12 +256,86 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
     })
 }
 
+const LOG_DIAGNOSTIC_PREFIX_BYTES: u64 = 8 * 1024;
+
+struct LogDiagnostics {
+    stdout_prefix: Vec<u8>,
+    stderr_prefix: Vec<u8>,
+    stdout_matches_expected: Option<bool>,
+    read_error: Option<String>,
+}
+
+fn collect_log_diagnostics(
+    stdout_path: &Path,
+    stderr_path: &Path,
+    expected_stdout: Option<&str>,
+) -> LogDiagnostics {
+    let mut read_error = None;
+    let stdout_prefix = read_log_prefix(stdout_path).unwrap_or_else(|error| {
+        read_error.get_or_insert_with(|| format!("failed to read launch stdout log: {error}"));
+        Vec::new()
+    });
+    let stderr_prefix = read_log_prefix(stderr_path).unwrap_or_else(|error| {
+        read_error.get_or_insert_with(|| format!("failed to read launch stderr log: {error}"));
+        Vec::new()
+    });
+    let stdout_matches_expected = expected_stdout.map(|expected| {
+        file_contents_equal(stdout_path, expected.as_bytes()).unwrap_or_else(|error| {
+            read_error
+                .get_or_insert_with(|| format!("failed to compare launch stdout log: {error}"));
+            false
+        })
+    });
+
+    LogDiagnostics {
+        stdout_prefix,
+        stderr_prefix,
+        stdout_matches_expected,
+        read_error,
+    }
+}
+
+fn read_log_prefix(path: &Path) -> io::Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    fs::File::open(path)?
+        .take(LOG_DIAGNOSTIC_PREFIX_BYTES)
+        .read_to_end(&mut contents)?;
+    Ok(contents)
+}
+
+fn file_contents_equal(path: &Path, expected: &[u8]) -> io::Result<bool> {
+    let mut file = fs::File::open(path)?;
+    let mut buffer = [0_u8; 8 * 1024];
+    let mut offset = 0;
+
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(offset == expected.len());
+        }
+
+        let remaining = expected.len().saturating_sub(offset);
+        let comparable = read.min(remaining);
+        if buffer[..comparable] != expected[offset..offset + comparable] {
+            return Ok(false);
+        }
+        offset += comparable;
+        if comparable < read {
+            return Ok(false);
+        }
+    }
+}
+
 fn run_capture(
     program: &Path,
     timeout: Duration,
     stdout_log: fs::File,
     stderr_log: fs::File,
 ) -> CaptureOutcome {
+    let containment = match ProcessContainment::new() {
+        Ok(containment) => containment,
+        Err(error) => return CaptureOutcome::LaunchFailed { error },
+    };
     let mut child = match Command::new(program)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_log))
@@ -283,20 +345,28 @@ fn run_capture(
         Ok(child) => child,
         Err(error) => return CaptureOutcome::LaunchFailed { error },
     };
+    if let Err(error) = containment.assign(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return CaptureOutcome::LaunchFailed { error };
+    }
 
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return CaptureOutcome::Completed { status },
+            Ok(Some(status)) => {
+                drop(containment);
+                return CaptureOutcome::Completed { status };
+            }
             Ok(None) => {}
             Err(error) => {
-                terminate_process_tree(&mut child);
+                containment.terminate(&mut child);
                 let _ = child.wait();
                 return CaptureOutcome::LaunchFailed { error };
             }
         }
         if started.elapsed() >= timeout {
-            terminate_process_tree(&mut child);
+            containment.terminate(&mut child);
             let status = child.wait().ok();
             return CaptureOutcome::Timeout { status };
         }
@@ -304,24 +374,111 @@ fn run_capture(
     }
 }
 
-fn terminate_process_tree(child: &mut std::process::Child) {
+struct ProcessContainment {
     #[cfg(windows)]
-    {
-        let pid = child.id().to_string();
-        let terminated_tree = Command::new("taskkill")
-            .args(["/PID", pid.as_str(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !terminated_tree {
+    job: process_job::JobObject,
+}
+
+impl ProcessContainment {
+    fn new() -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                job: process_job::JobObject::new_kill_on_close()?,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    fn assign(&self, child: &std::process::Child) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.job.assign(child)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Ok(())
+        }
+    }
+
+    fn terminate(self, child: &mut std::process::Child) {
+        #[cfg(windows)]
+        {
+            let _ = child;
+            drop(self);
+        }
+        #[cfg(not(windows))]
+        {
             let _ = child.kill();
         }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = child.kill();
+}
+
+#[cfg(windows)]
+mod process_job {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows::core::PCWSTR;
+
+    pub struct JobObject(HANDLE);
+
+    impl JobObject {
+        pub fn new_kill_on_close() -> io::Result<Self> {
+            let handle = unsafe {
+                // Safety: null attributes and name request an unnamed job object with default security.
+                CreateJobObjectW(None, PCWSTR::null())
+            }
+            .map_err(|error| {
+                io::Error::other(format!("failed to create launch job object: {error}"))
+            })?;
+            let job = Self(handle);
+            let mut information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            unsafe {
+                // Safety: `information` is a valid extended-limit struct for the duration of the call.
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const information).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            }
+            .map_err(|error| {
+                io::Error::other(format!("failed to configure launch job object: {error}"))
+            })?;
+            Ok(job)
+        }
+
+        pub fn assign(&self, child: &std::process::Child) -> io::Result<()> {
+            unsafe {
+                // Safety: both handles are live kernel handles owned by this process.
+                AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle()))
+            }
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "failed to assign artifact to launch job object: {error}"
+                ))
+            })
+        }
+    }
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            unsafe {
+                // Safety: this is the sole owned copy of the job handle.
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
 }
 

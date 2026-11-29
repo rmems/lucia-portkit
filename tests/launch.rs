@@ -224,6 +224,42 @@ fn timeout_terminates_the_artifact_process_tree() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn completed_launch_terminates_the_artifact_process_tree() {
+    let test_dir = TestDir::new("launch", "tree completion");
+    let artifact = copy_artifact(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let marker = test_dir.path().join("descendant-survived-completion.txt");
+    let marker_value = marker.to_string_lossy().into_owned();
+
+    let output = run_launch(
+        &artifact,
+        &work_dir,
+        &[],
+        &[
+            ("LUCIA_LAUNCH_FIXTURE_SPAWN_HANGING_CHILD", "1"),
+            (
+                "LUCIA_LAUNCH_FIXTURE_CHILD_DELAYED_WRITE",
+                marker_value.as_str(),
+            ),
+        ],
+    );
+
+    assert!(
+        output.status.success(),
+        "unexpected stderr: {}",
+        stderr_text(&output)
+    );
+    let manifest = manifest_json(&work_dir);
+    assert_eq!(manifest["result"]["status"], "success");
+    thread::sleep(Duration::from_millis(2_500));
+    assert!(
+        !marker.exists(),
+        "descendant survived completed launch and wrote its marker"
+    );
+}
+
 #[test]
 fn stdout_mismatch_is_actionable_failure() {
     let test_dir = TestDir::new("launch", "stdout mismatch");
