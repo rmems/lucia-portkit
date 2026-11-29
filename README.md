@@ -1,2 +1,115 @@
-# lucia-portkit
-Experimental Rust toolchain for PS5-to-PC interoperability. GTA VI is the first research target; gameplay is not supported yet.
+# Lucia PortKit
+
+Experimental Windows-first Rust tooling for PS5-to-PC interoperability research. GTA VI is the first research target; gameplay is not supported today.
+
+Lucia PortKit is an orchestration and evidence harness. It is not a PS5 translation layer, emulator, recompiler, or replacement for [AnyPS5](https://github.com/boykopovar/AnyPS5).
+
+## What works today
+
+**Nothing is converted, booted, or playable yet.** The repository currently contains project documentation and licensing only.
+
+| Area | Status today | Tracking |
+| --- | --- | --- |
+| Rust CLI input validation | Not implemented | [#2](https://github.com/rmems/lucia-portkit/issues/2) |
+| AnyPS5 conversion pipeline and provenance manifest | Not implemented | [#3](https://github.com/rmems/lucia-portkit/issues/3) |
+| Converted-fixture launch diagnostics | Not implemented | [#4](https://github.com/rmems/lucia-portkit/issues/4) |
+| Clean Windows CI workflow | Not implemented | [#5](https://github.com/rmems/lucia-portkit/issues/5) |
+| GTA VI first boot research | Blocked on v0.1 and suitable lawful inputs | [#6](https://github.com/rmems/lucia-portkit/issues/6) |
+| RTX 5080 frame-time baseline | Blocked on repeatable rendered gameplay | [#7](https://github.com/rmems/lucia-portkit/issues/7) |
+
+## Project scope
+
+Lucia PortKit owns only the Rust orchestration layer:
+
+1. validate explicit user-supplied input and work-directory paths;
+2. invoke a separately installed, explicitly selected backend executable;
+3. record backend, input, output, and result provenance in a versioned manifest;
+4. launch converted artifacts without elevation or shell interpolation;
+5. capture stdout, stderr, exit status, elapsed time, and target-specific evidence;
+6. publish reproducible CI and performance evidence without proprietary inputs.
+
+[AnyPS5](https://github.com/boykopovar/AnyPS5) is a replaceable external backend. It provides the relinker, system libraries, graphics translation, and shader recompilation. Lucia must not absorb those responsibilities.
+
+[GTAVI-Recomp](https://github.com/JamesCicada/GTAVI-Recomp) is a research reference for GTA VI compatibility planning, legal boundaries, test structure, and progress reporting. Lucia does not duplicate its game-specific research program.
+
+## Supported inputs
+
+### Supported today
+
+No conversion input is supported yet because the CLI and conversion pipeline do not exist.
+
+### Planned for v0.1
+
+The v0.1 end-to-end fixture must be redistributable and suitable for public CI. The CLI will require explicit input and work-directory paths and must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
+
+The backend is never downloaded automatically by the conversion pipeline. The operator or CI environment must install or select it explicitly.
+
+### Future retail-game research
+
+Retail-game research may use only suitable, lawfully available inputs supplied by the user. The project does not provide, link to, or explain how to obtain game content, firmware, decryption keys, entitlements, PS5 backups, Sony SDK material, or extracted assets.
+
+A converted executable is derived from its input. It must remain on the user's machine and must not be committed, uploaded to CI artifacts, attached to issues, published in releases, or otherwise distributed.
+
+## Compatibility language
+
+These terms have separate meanings. A later stage never redefines an earlier failure as success.
+
+| Term | Meaning | Minimum evidence |
+| --- | --- | --- |
+| **Converted** | The pinned backend produced the expected native artifact for a supported input. Conversion success says nothing about whether the artifact runs. | Versioned manifest with backend tag or commit, backend executable identity, input hash, output hash, conversion command/result, and failure classification. Negative tests use a stub backend. |
+| **Launched** | The converted artifact was started without elevation or shell interpolation. Launch success says nothing about reaching gameplay. | stdout, stderr, exit status, elapsed time, timeout classification, and actionable diagnostics. |
+| **Booted** | The artifact reached a target-specific documented stage beyond process launch. For the v0.1 fixture this is the fixture's expected output; for GTA VI it is a separately recorded first-boot stage. | Two runs reproduce the same stage with the same input revision, backend revision, settings, and environment. Conversion success alone is never boot evidence. |
+| **Playable** | The target reaches repeatable rendered gameplay with enough interaction and stability to measure. | Repeatable rendered scene, input evidence, audio status, save status where applicable, settings, resolution, driver, median frame time, and 95th-percentile frame time. |
+
+Boot, rendered frames, input, audio, and saves are separate checks for retail-game research. Do not collapse them into one compatibility claim.
+
+## Milestones and evidence gates
+
+### v0.1 — End-to-end Windows fixture
+
+v0.1 is complete when a clean Windows runner can validate inputs, convert a redistributable fixture through a pinned external AnyPS5 backend, launch the converted artifact, verify its expected output, and publish the manifest and logs without proprietary inputs.
+
+Required evidence:
+
+- validation failures exit nonzero and do not modify input;
+- conversion uses an explicitly selected backend executable;
+- incompatible backends are rejected;
+- failed conversions are never reported as success;
+- stdout, stderr, exit status, elapsed time, and timeout state are captured;
+- CI distinguishes real-backend results from stub-only results.
+
+### v0.2 — GTA VI compatibility research
+
+v0.2 starts only after v0.1 and only when suitable lawful inputs exist. It tracks one supported retail build at a time and records build ID, backend revision, settings, last verified stage, and first blocker.
+
+A first boot is reproducible only when a second run reaches the same stage with the same versions and settings. After repeatable rendered gameplay exists, the RTX 5080 baseline must report scene, resolution, driver, settings, median frame time, 95th-percentile frame time, and enough detail to rerun the comparison.
+
+## Backend boundary and pin policy
+
+AnyPS5 is GPL-2.0-only. Lucia PortKit's original Rust code is Apache-2.0. To keep that boundary clear:
+
+- do not copy AnyPS5 or GTAVI-Recomp source into this repository;
+- do not link AnyPS5 or GTAVI-Recomp libraries into Lucia;
+- do not bundle AnyPS5 binaries in Lucia releases;
+- invoke AnyPS5 only as a separately obtained external executable;
+- credit both upstream projects;
+- review licensing and distribution requirements before changing any of these rules.
+
+The initial reference backend is AnyPS5 [`v0.1.5`](https://github.com/boykopovar/AnyPS5/releases/tag/v0.1.5), because it has published release artifacts. GTAVI-Recomp's comparison pin is AnyPS5 commit [`15826135019b8c7de27f42661a850a1dd9750932`](https://github.com/boykopovar/AnyPS5/tree/15826135019b8c7de27f42661a850a1dd9750932); use that only when exact comparability with GTAVI-Recomp's measurements is required. Never use a floating `main` revision as a reproducibility pin.
+
+Every conversion manifest must identify the backend tag or commit, executable path, executable hash when available, input hash, output hash, command result, and whether the backend was real or a stub.
+
+## CI and artifact rules
+
+CI may use only redistributable fixtures and explicitly provisioned backends. Jobs that exercise only a stub backend must be labeled as stub-only. CI must not consume or publish retail game files, firmware, keys, PS5 backups, converted retail executables, extracted assets, or logs containing proprietary content.
+
+## Licensing and credit
+
+Lucia PortKit's original code and documentation are licensed under [Apache-2.0](LICENSE).
+
+Upstream projects:
+
+- [AnyPS5](https://github.com/boykopovar/AnyPS5) — GPL-2.0-only; external backend and implementation reference.
+- [GTAVI-Recomp](https://github.com/JamesCicada/GTAVI-Recomp) — GPL-2.0-only; GTA VI research and progress-methodology reference.
+
+Lucia PortKit is independent research software and is not affiliated with, authorized, or endorsed by Sony Interactive Entertainment, Rockstar Games, or Take-Two Interactive. PlayStation and PS5 are trademarks of Sony Interactive Entertainment. GTA VI and related marks belong to their respective owners.
