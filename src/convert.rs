@@ -104,16 +104,10 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
         assess_output_artifact(&output_inspection, &mut assessment);
     }
 
-    let elapsed_ms = elapsed_millis(started.elapsed());
-    let success = assessment.failure_kind.is_none();
-    let manifest = build_conversion_manifest(
-        options,
-        &prepared,
-        &assessment,
-        output_inspection,
-        success,
-        elapsed_ms,
-    );
+    assessment.elapsed_ms = elapsed_millis(started.elapsed());
+    assessment.success = assessment.failure_kind.is_none();
+    let success = assessment.success;
+    let manifest = build_conversion_manifest(options, &prepared, &assessment, output_inspection);
     write_manifest_json(&prepared.manifest_path, &manifest)?;
 
     Ok(ConversionOutcome {
@@ -204,6 +198,8 @@ fn reject_existing_conversion_artifact(path: &Path) -> Result<(), String> {
 
 #[derive(Default)]
 struct ConversionAssessment {
+    success: bool,
+    elapsed_ms: u64,
     reported_revision: Option<String>,
     failure_kind: Option<String>,
     message: Option<String>,
@@ -383,8 +379,6 @@ fn build_conversion_manifest(
     prepared: &PreparedConversion,
     assessment: &ConversionAssessment,
     output_inspection: ArtifactInspection,
-    success: bool,
-    elapsed_ms: u64,
 ) -> ConversionManifest {
     ConversionManifest {
         schema_version: 1,
@@ -418,10 +412,14 @@ fn build_conversion_manifest(
             stderr_path: prepared.stderr_path.to_string_lossy().into_owned(),
         },
         result: ResultProvenance {
-            status: if success { "success" } else { "failure" },
+            status: if assessment.success {
+                "success"
+            } else {
+                "failure"
+            },
             failure_kind: assessment.failure_kind.clone(),
             exit_code: assessment.exit_code,
-            elapsed_ms,
+            elapsed_ms: assessment.elapsed_ms,
             message: assessment.message.clone(),
         },
     }

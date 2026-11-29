@@ -163,42 +163,44 @@ fn incompatible_backend_revision_is_rejected_before_conversion() {
     );
 }
 
-fn assert_backend_failure(
-    test_name: &str,
-    envs: &[(&str, &str)],
-    expected_stderr: &str,
-    failure_kind: &str,
+struct BackendFailureScenario<'a> {
+    test_name: &'a str,
+    envs: &'a [(&'a str, &'a str)],
+    expected_stderr: &'a str,
+    failure_kind: &'a str,
     exit_code: i64,
-) {
-    let test_dir = TestDir::new("conversion", test_name);
+}
+
+fn assert_backend_failure(scenario: BackendFailureScenario<'_>) {
+    let test_dir = TestDir::new("conversion", scenario.test_name);
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
 
-    let output = run_convert(&input, &work_dir, envs);
+    let output = run_convert(&input, &work_dir, scenario.envs);
 
     assert!(!output.status.success());
     assert!(
-        stderr_text(&output).contains(expected_stderr),
+        stderr_text(&output).contains(scenario.expected_stderr),
         "unexpected stderr: {}",
         stderr_text(&output)
     );
 
     let manifest = manifest_json(&work_dir);
     assert_eq!(manifest["result"]["status"], "failure");
-    assert_eq!(manifest["result"]["failure_kind"], failure_kind);
-    assert_eq!(manifest["result"]["exit_code"], exit_code);
+    assert_eq!(manifest["result"]["failure_kind"], scenario.failure_kind);
+    assert_eq!(manifest["result"]["exit_code"], scenario.exit_code);
     assert!(manifest["output"]["sha256"].is_null());
 }
 
 #[test]
 fn nonzero_backend_exit_is_never_reported_as_success() {
-    assert_backend_failure(
-        "backend failure",
-        &[("LUCIA_STUB_FAIL_CONVERSION", "1")],
-        "backend exited with code 2",
-        "backend_exit_nonzero",
-        2,
-    );
+    assert_backend_failure(BackendFailureScenario {
+        test_name: "backend failure",
+        envs: &[("LUCIA_STUB_FAIL_CONVERSION", "1")],
+        expected_stderr: "backend exited with code 2",
+        failure_kind: "backend_exit_nonzero",
+        exit_code: 2,
+    });
 }
 
 #[test]
@@ -229,13 +231,13 @@ fn input_rehash_failure_is_recorded_with_logs_and_manifest() {
 
 #[test]
 fn zero_exit_without_output_is_never_reported_as_success() {
-    assert_backend_failure(
-        "missing output",
-        &[("LUCIA_STUB_OMIT_OUTPUT", "1")],
-        "did not produce the expected output",
-        "output_missing",
-        0,
-    );
+    assert_backend_failure(BackendFailureScenario {
+        test_name: "missing output",
+        envs: &[("LUCIA_STUB_OMIT_OUTPUT", "1")],
+        expected_stderr: "did not produce the expected output",
+        failure_kind: "output_missing",
+        exit_code: 0,
+    });
 }
 
 #[cfg(windows)]
