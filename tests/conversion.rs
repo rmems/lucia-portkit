@@ -266,6 +266,27 @@ fn incompatible_backend_revision_is_rejected_before_conversion() {
     );
 }
 
+#[test]
+fn overlong_version_output_is_not_accepted_as_complete() {
+    let test_dir = TestDir::new("conversion", "overlong version output");
+    let input = copy_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+
+    let output = run_convert(
+        &input,
+        &work_dir,
+        &[("LUCIA_STUB_VERSION_TRAILING_BYTES", "8170")],
+    );
+
+    assert_failed_process(&output, "exceeded the 8192 byte parse limit");
+    assert!(!output_path(&work_dir).exists());
+    let manifest = manifest_json(&work_dir);
+    assert_eq!(
+        manifest["result"]["failure_kind"],
+        "backend_version_unrecognized"
+    );
+}
+
 struct BackendFailureScenario<'a> {
     test_name: &'a str,
     envs: &'a [(&'a str, &'a str)],

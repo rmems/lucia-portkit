@@ -45,7 +45,17 @@ fn run_version_probe() -> i32 {
     }
     let version = env::var("LUCIA_STUB_VERSION").unwrap_or_else(|_| "62bd7dd".to_owned());
     println!("relinker {version}");
+    write_version_trailing_output();
     0
+}
+
+fn write_version_trailing_output() {
+    let Some(bytes) = env_usize("LUCIA_STUB_VERSION_TRAILING_BYTES") else {
+        return;
+    };
+    if write_repeated_stdout_bytes(b' ', bytes) {
+        let _ = io::stdout().lock().write_all(b" trailing\n");
+    }
 }
 
 fn delete_input_if_requested(args: &[std::ffi::OsString]) -> Option<i32> {
@@ -112,20 +122,25 @@ fn sleep_from_env(name: &str) {
 }
 
 fn write_verbose_output() {
-    let Some(bytes) = env::var("LUCIA_STUB_VERBOSE_BYTES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-    else {
-        return;
-    };
+    if let Some(bytes) = env_usize("LUCIA_STUB_VERBOSE_BYTES") {
+        let _ = write_repeated_stdout_bytes(b'x', bytes);
+    }
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    env::var(name).ok()?.parse::<usize>().ok()
+}
+
+fn write_repeated_stdout_bytes(fill: u8, bytes: usize) -> bool {
     let mut stdout = io::stdout().lock();
-    let chunk = [b'x'; 4096];
+    let chunk = [fill; 4096];
     let mut remaining = bytes;
     while remaining > 0 {
         let length = remaining.min(chunk.len());
         if stdout.write_all(&chunk[..length]).is_err() {
-            return;
+            return false;
         }
         remaining -= length;
     }
+    true
 }

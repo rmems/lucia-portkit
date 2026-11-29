@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_VERSION_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_CONVERSION_TIMEOUT_SECONDS: u64 = 3600;
 const LOG_DIAGNOSTIC_PREFIX_BYTES: u64 = 8 * 1024;
+const VERSION_OUTPUT_MAX_BYTES: u64 = 8 * 1024;
 
 #[derive(Debug)]
 pub struct ConvertOptions {
@@ -198,6 +199,7 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
     let backend_hash = sha256_file(&backend_path)
         .map_err(|error| format!("failed to hash backend executable: {error}"))?;
     create_conversion_lock(&paths.lock, &stem)?;
+    verify_publication_support(&paths, &stem)?;
     create_conversion_logs(&paths)?;
 
     let conversion_args = vec![
@@ -263,6 +265,34 @@ fn create_conversion_lock(lock_path: &Path, stem: &str) -> Result<(), String> {
         }
     })?;
     Ok(())
+}
+
+fn verify_publication_support(paths: &ConversionPaths, stem: &str) -> Result<(), String> {
+    let probe_path = paths
+        .lock
+        .with_file_name(format!(".{stem}.{}.publish-probe", std::process::id()));
+    match fs::hard_link(&paths.lock, &probe_path) {
+        Ok(()) => match fs::remove_file(&probe_path) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = fs::remove_file(&paths.lock);
+                Err(format!(
+                    "failed to remove publication capability probe '{}': {error}",
+                    probe_path.display()
+                ))
+            }
+        },
+        Err(error) => {
+            let _ = fs::remove_file(&paths.lock);
+            Err(format!(
+                "work directory '{}' does not support the no-clobber publication required for atomic conversion output: {error}",
+                paths
+                    .lock
+                    .parent()
+                    .map_or_else(|| paths.lock.display(), Path::display)
+            ))
+        }
+    }
 }
 
 fn create_conversion_logs(paths: &ConversionPaths) -> Result<(), String> {
@@ -333,10 +363,25 @@ fn probe_backend_revision(
             stderr: &prepared.stderr_path,
         },
     );
-    assess_version_probe_outcome(prepared, options, outcome, &mut assessment);
+    assess_backend_outcome(
+        BackendOutcomeAssessment::new(
+            outcome,
+            VERSION_BACKEND_OUTCOME_LABELS,
+            options.version_timeout_seconds,
+        ),
+        &mut assessment,
+        |status, assessment| {
+            if status.success() {
+                assess_successful_version_probe(prepared, options, assessment);
+            } else {
+                assess_failed_version_status(prepared, status, assessment);
+            }
+        },
+    );
     assessment
 }
 
+#[derive(Clone, Copy)]
 struct BackendOutcomeLabels {
     process_description: &'static str,
     timeout_kind: &'static str,
@@ -344,13 +389,50 @@ struct BackendOutcomeLabels {
     wait_kind: &'static str,
 }
 
-fn assess_backend_outcome(
+const VERSION_BACKEND_OUTCOME_LABELS: BackendOutcomeLabels = BackendOutcomeLabels {
+    process_description: "backend --version",
+    timeout_kind: "backend_version_timeout",
+    spawn_kind: "backend_version_check_failed",
+    wait_kind: "backend_version_check_failed",
+};
+
+const CONVERSION_BACKEND_OUTCOME_LABELS: BackendOutcomeLabels = BackendOutcomeLabels {
+    process_description: "backend conversion process",
+    timeout_kind: "backend_conversion_timeout",
+    spawn_kind: "backend_spawn_failed",
+    wait_kind: "backend_wait_failed",
+};
+
+struct BackendOutcomeAssessment {
     outcome: Result<ProcessCaptureOutcome, String>,
     labels: BackendOutcomeLabels,
     timeout_seconds: u64,
+}
+
+impl BackendOutcomeAssessment {
+    fn new(
+        outcome: Result<ProcessCaptureOutcome, String>,
+        labels: BackendOutcomeLabels,
+        timeout_seconds: u64,
+    ) -> Self {
+        Self {
+            outcome,
+            labels,
+            timeout_seconds,
+        }
+    }
+}
+
+fn assess_backend_outcome(
+    backend_outcome: BackendOutcomeAssessment,
     assessment: &mut ConversionAssessment,
     on_completed: impl FnOnce(ExitStatus, &mut ConversionAssessment),
 ) {
+    let BackendOutcomeAssessment {
+        outcome,
+        labels,
+        timeout_seconds,
+    } = backend_outcome;
     match outcome {
         Ok(ProcessCaptureOutcome::Completed { status }) => on_completed(status, assessment),
         Ok(ProcessCaptureOutcome::Timeout { status }) => {
@@ -383,32 +465,6 @@ fn assess_backend_outcome(
             assessment.fail("backend_log_open_failed", error);
         }
     }
-}
-
-fn assess_version_probe_outcome(
-    prepared: &PreparedConversion,
-    options: &ConvertOptions,
-    outcome: Result<ProcessCaptureOutcome, String>,
-    assessment: &mut ConversionAssessment,
-) {
-    assess_backend_outcome(
-        outcome,
-        BackendOutcomeLabels {
-            process_description: "backend --version",
-            timeout_kind: "backend_version_timeout",
-            spawn_kind: "backend_version_check_failed",
-            wait_kind: "backend_version_check_failed",
-        },
-        options.version_timeout_seconds,
-        assessment,
-        |status, assessment| {
-            if status.success() {
-                assess_successful_version_probe(prepared, options, assessment);
-            } else {
-                assess_failed_version_status(prepared, status, assessment);
-            }
-        },
-    );
 }
 
 fn assess_failed_version_status(
@@ -445,7 +501,7 @@ fn assess_successful_version_probe(
     options: &ConvertOptions,
     assessment: &mut ConversionAssessment,
 ) {
-    let stdout_prefix = match read_log_prefix(&prepared.stdout_path) {
+    let stdout_prefix = match read_log_bytes(&prepared.stdout_path, VERSION_OUTPUT_MAX_BYTES + 1) {
         Ok(bytes) => bytes,
         Err(error) => {
             assessment.fail(
@@ -455,7 +511,25 @@ fn assess_successful_version_probe(
             return;
         }
     };
-    match parse_version_output(&stdout_prefix) {
+    if stdout_prefix.len() as u64 > VERSION_OUTPUT_MAX_BYTES {
+        assessment.fail(
+            "backend_version_unrecognized",
+            format!(
+                "backend --version output exceeded the {} byte parse limit and cannot be treated as complete",
+                VERSION_OUTPUT_MAX_BYTES
+            ),
+        );
+        return;
+    }
+    assess_version_revision(&stdout_prefix, options, assessment);
+}
+
+fn assess_version_revision(
+    stdout: &[u8],
+    options: &ConvertOptions,
+    assessment: &mut ConversionAssessment,
+) {
+    match parse_version_output(stdout) {
         Some(reported) if revision_matches(&options.backend_revision, &reported) => {
             assessment.reported_revision = Some(reported);
         }
@@ -493,24 +567,12 @@ fn run_backend_conversion(
             stderr: &prepared.stderr_path,
         },
     );
-    assess_conversion_outcome(prepared, options, outcome, assessment);
-}
-
-fn assess_conversion_outcome(
-    prepared: &PreparedConversion,
-    options: &ConvertOptions,
-    outcome: Result<ProcessCaptureOutcome, String>,
-    assessment: &mut ConversionAssessment,
-) {
     assess_backend_outcome(
-        outcome,
-        BackendOutcomeLabels {
-            process_description: "backend conversion process",
-            timeout_kind: "backend_conversion_timeout",
-            spawn_kind: "backend_spawn_failed",
-            wait_kind: "backend_wait_failed",
-        },
-        options.conversion_timeout_seconds,
+        BackendOutcomeAssessment::new(
+            outcome,
+            CONVERSION_BACKEND_OUTCOME_LABELS,
+            options.conversion_timeout_seconds,
+        ),
         assessment,
         |status, assessment| assess_completed_conversion(prepared, status, assessment),
     );
@@ -571,9 +633,13 @@ fn run_backend_process(
 }
 
 fn read_log_prefix(path: &Path) -> io::Result<Vec<u8>> {
+    read_log_bytes(path, LOG_DIAGNOSTIC_PREFIX_BYTES)
+}
+
+fn read_log_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut contents = Vec::new();
     fs::File::open(path)?
-        .take(LOG_DIAGNOSTIC_PREFIX_BYTES)
+        .take(limit)
         .read_to_end(&mut contents)?;
     Ok(contents)
 }
