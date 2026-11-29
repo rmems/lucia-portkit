@@ -18,6 +18,7 @@ fn main() {
 }
 
 fn run() -> i32 {
+    // nosemgrep: CLI intentionally accepts non-Unicode Windows paths.
     let mut args = env::args_os().skip(1);
     let Some(output) = args.next().map(PathBuf::from) else {
         eprintln!("usage: lucia-fixture-generator <OUTPUT>");
