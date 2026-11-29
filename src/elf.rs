@@ -27,10 +27,30 @@ struct ElfLayout {
     dynamic_size: u64,
 }
 
+struct ProgramHeaderLayout {
+    offset: u64,
+    entry_size: usize,
+    count: u16,
+}
+
+struct ProgramHeaderInfo {
+    kind: u32,
+    offset: u64,
+    virtual_address: u64,
+    file_size: u64,
+}
+
 struct DynamicStringReferences {
     string_table_address: u64,
     string_table_size: u64,
     soname_offset: u64,
+}
+
+#[derive(Default)]
+struct DynamicStringReferencesBuilder {
+    string_table_address: Option<u64>,
+    string_table_size: Option<u64>,
+    soname_offset: Option<u64>,
 }
 
 pub(crate) fn is_elf_file(path: &Path) -> io::Result<bool> {
@@ -61,35 +81,13 @@ pub(crate) fn elf_soname(path: &Path) -> Option<String> {
 }
 
 fn elf_layout(file: &mut File) -> Option<ElfLayout> {
-    let mut header = [0_u8; ELF_HEADER_LEN];
-    read_at(file, 0, &mut header).ok()?;
-    if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 {
-        return None;
-    }
-    let program_header_offset = read_u64(&header, 32);
-    let program_header_size = usize::from(read_u16(&header, 54));
-    let program_header_count = read_u16(&header, 56);
-    if program_header_size < PROGRAM_HEADER_LEN || program_header_count > MAX_PROGRAM_HEADERS {
-        return None;
-    }
-
+    let header = read_elf_header(file)?;
+    let header_layout = program_header_layout(&header)?;
     let mut load_segments = Vec::new();
     let mut dynamic = None;
-    for index in 0..program_header_count {
-        let offset =
-            program_header_offset.checked_add(u64::from(index) * program_header_size as u64)?;
-        let mut program_header = [0_u8; PROGRAM_HEADER_LEN];
-        read_at(file, offset, &mut program_header).ok()?;
-        let kind = read_u32(&program_header, 0);
-        if kind == PT_LOAD {
-            load_segments.push(LoadSegment {
-                offset: read_u64(&program_header, 8),
-                virtual_address: read_u64(&program_header, 16),
-                file_size: read_u64(&program_header, 40),
-            });
-        } else if kind == PT_DYNAMIC {
-            dynamic = Some((read_u64(&program_header, 8), read_u64(&program_header, 40)));
-        }
+    for index in 0..header_layout.count {
+        let program_header = read_program_header(file, &header_layout, index)?;
+        collect_program_header(program_header, &mut load_segments, &mut dynamic);
     }
     let (dynamic_offset, dynamic_size) = dynamic?;
     Some(ElfLayout {
@@ -99,36 +97,108 @@ fn elf_layout(file: &mut File) -> Option<ElfLayout> {
     })
 }
 
+fn read_elf_header(file: &mut File) -> Option<[u8; ELF_HEADER_LEN]> {
+    let mut header = [0_u8; ELF_HEADER_LEN];
+    read_at(file, 0, &mut header).ok()?;
+    if header[..6] != *b"\x7fELF\x02\x01" {
+        return None;
+    }
+    Some(header)
+}
+
+fn program_header_layout(header: &[u8; ELF_HEADER_LEN]) -> Option<ProgramHeaderLayout> {
+    let entry_size = usize::from(read_u16(header, 54));
+    if entry_size < PROGRAM_HEADER_LEN {
+        return None;
+    }
+    let count = read_u16(header, 56);
+    if count > MAX_PROGRAM_HEADERS {
+        return None;
+    }
+    Some(ProgramHeaderLayout {
+        offset: read_u64(header, 32),
+        entry_size,
+        count,
+    })
+}
+
+fn read_program_header(
+    file: &mut File,
+    layout: &ProgramHeaderLayout,
+    index: u16,
+) -> Option<ProgramHeaderInfo> {
+    let offset = layout
+        .offset
+        .checked_add(u64::from(index) * layout.entry_size as u64)?;
+    let mut bytes = [0_u8; PROGRAM_HEADER_LEN];
+    read_at(file, offset, &mut bytes).ok()?;
+    Some(ProgramHeaderInfo {
+        kind: read_u32(&bytes, 0),
+        offset: read_u64(&bytes, 8),
+        virtual_address: read_u64(&bytes, 16),
+        file_size: read_u64(&bytes, 40),
+    })
+}
+
+fn collect_program_header(
+    program_header: ProgramHeaderInfo,
+    load_segments: &mut Vec<LoadSegment>,
+    dynamic: &mut Option<(u64, u64)>,
+) {
+    match program_header.kind {
+        PT_LOAD => load_segments.push(LoadSegment {
+            offset: program_header.offset,
+            virtual_address: program_header.virtual_address,
+            file_size: program_header.file_size,
+        }),
+        PT_DYNAMIC => *dynamic = Some((program_header.offset, program_header.file_size)),
+        _ => {}
+    }
+}
+
 fn dynamic_string_references(
     file: &mut File,
     layout: &ElfLayout,
 ) -> Option<DynamicStringReferences> {
-    let entry_count = (layout.dynamic_size / 16).min(MAX_DYNAMIC_ENTRIES);
-    let mut string_table_address = None;
-    let mut string_table_size = None;
-    let mut soname_offset = None;
-    for index in 0..entry_count {
-        let offset = layout.dynamic_offset.checked_add(index * 16)?;
-        let mut entry = [0_u8; 16];
-        read_at(file, offset, &mut entry).ok()?;
-        let tag = read_u64(&entry, 0);
-        let value = read_u64(&entry, 8);
-        if tag == 0 {
+    let mut references = DynamicStringReferencesBuilder::default();
+    for index in 0..dynamic_entry_count(layout.dynamic_size) {
+        let entry = read_dynamic_entry(file, layout.dynamic_offset, index)?;
+        if entry.0 == 0 {
             break;
         }
-        if tag == DT_STRTAB {
-            string_table_address = Some(value);
-        } else if tag == DT_STRSZ {
-            string_table_size = Some(value);
-        } else if tag == DT_SONAME {
-            soname_offset = Some(value);
+        references.record(entry.0, entry.1);
+    }
+    references.finish()
+}
+
+fn dynamic_entry_count(dynamic_size: u64) -> u64 {
+    (dynamic_size / 16).min(MAX_DYNAMIC_ENTRIES)
+}
+
+fn read_dynamic_entry(file: &mut File, dynamic_offset: u64, index: u64) -> Option<(u64, u64)> {
+    let offset = dynamic_offset.checked_add(index * 16)?;
+    let mut entry = [0_u8; 16];
+    read_at(file, offset, &mut entry).ok()?;
+    Some((read_u64(&entry, 0), read_u64(&entry, 8)))
+}
+
+impl DynamicStringReferencesBuilder {
+    fn record(&mut self, tag: u64, value: u64) {
+        match tag {
+            DT_STRTAB => self.string_table_address = Some(value),
+            DT_STRSZ => self.string_table_size = Some(value),
+            DT_SONAME => self.soname_offset = Some(value),
+            _ => {}
         }
     }
-    Some(DynamicStringReferences {
-        string_table_address: string_table_address?,
-        string_table_size: string_table_size?,
-        soname_offset: soname_offset?,
-    })
+
+    fn finish(self) -> Option<DynamicStringReferences> {
+        Some(DynamicStringReferences {
+            string_table_address: self.string_table_address?,
+            string_table_size: self.string_table_size?,
+            soname_offset: self.soname_offset?,
+        })
+    }
 }
 
 fn virtual_to_offset(address: u64, segments: &[LoadSegment]) -> Option<u64> {

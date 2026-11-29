@@ -136,11 +136,7 @@ fn write_module_output(
         .file_name()
         .expect("module path should have a file name")
         .to_string_lossy();
-    if file_name.ends_with(".guest.prx")
-        || file_name.ends_with(".esbak")
-        || file_name.ends_with(".prxbak")
-        || !is_elf_file(&path)?
-    {
+    if should_skip_module_file(&file_name, &path)? {
         return Ok(());
     }
     let target = output_directory
@@ -149,6 +145,16 @@ fn write_module_output(
         .join(format!("{file_name}.guest.prx"));
     fs::create_dir_all(target.parent().expect("module output should have a parent"))?;
     fs::write(target, b"lucia stub converted module\n")
+}
+
+fn should_skip_module_file(file_name: &str, path: &std::path::Path) -> std::io::Result<bool> {
+    if [".guest.prx", ".esbak", ".prxbak"]
+        .iter()
+        .any(|suffix| file_name.ends_with(suffix))
+    {
+        return Ok(true);
+    }
+    is_elf_file(path).map(|is_elf| !is_elf)
 }
 
 fn is_elf_file(path: &std::path::Path) -> std::io::Result<bool> {
