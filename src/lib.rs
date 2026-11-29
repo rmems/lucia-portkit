@@ -3,4 +3,5 @@
 pub mod convert;
 mod evidence;
 pub mod launch;
+mod launch_logs;
 pub mod validate;

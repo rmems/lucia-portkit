@@ -4,12 +4,13 @@ use crate::evidence::{
     artifact_entry_exists, artifact_stem, create_new_file, elapsed_millis, sha256_file,
     summarize_output, unix_seconds, write_new_file,
 };
+use crate::launch_logs::collect_log_diagnostics;
 use process_wrap::std::{ChildWrapper, CommandWrap};
 #[cfg(windows)]
 use process_wrap::std::{JobObject, KillOnDrop};
 use serde::Serialize;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::thread;
@@ -91,29 +92,10 @@ enum CaptureOutcome {
 }
 
 pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
-    let artifact_path = prepare_artifact_path(&options.artifact)?;
-    let work_dir_path = prepare_work_dir(&options.work_dir)?;
-    let stem = artifact_stem(&artifact_path, "artifact");
-    let manifest_path = work_dir_path.join(format!("{stem}.launch-manifest.json"));
-    let stdout_path = work_dir_path.join(format!("{stem}.launch.stdout.txt"));
-    let stderr_path = work_dir_path.join(format!("{stem}.launch.stderr.txt"));
-
-    reject_existing_outputs([&manifest_path, &stdout_path, &stderr_path])?;
-
-    let artifact_hash = sha256_file(&artifact_path)
-        .map_err(|error| format!("failed to hash launch artifact: {error}"))?;
-    let artifact_size = fs::metadata(&artifact_path)
-        .map_err(|error| format!("failed to inspect launch artifact: {error}"))?
-        .len();
-
-    let stdout_log = create_new_file(&stdout_path)
-        .map_err(|error| format!("failed to create launch stdout log: {error}"))?;
-    let stderr_log = create_new_file(&stderr_path)
-        .map_err(|error| format!("failed to create launch stderr log: {error}"))?;
-
+    let (prepared, stdout_log, stderr_log) = prepare_launch(options)?;
     let started = Instant::now();
     let capture = run_capture(
-        &artifact_path,
+        &prepared.artifact_path,
         Duration::from_secs(options.timeout_seconds),
         stdout_log,
         stderr_log,
@@ -121,32 +103,87 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
     let elapsed_ms = elapsed_millis(started.elapsed());
 
     let mut assessment = assess_capture(capture, options.timeout_seconds);
-    apply_log_assessment(&mut assessment, &stdout_path, &stderr_path, options);
-    apply_integrity_assessment(&mut assessment, &artifact_path, &artifact_hash);
-
-    let success = assessment.failure_kind.is_none();
-    write_launch_manifest(
-        ManifestInput {
-            manifest_path: &manifest_path,
-            artifact_path: &artifact_path,
-            artifact_hash: &artifact_hash,
-            artifact_size,
-            stdout_path: &stdout_path,
-            stderr_path: &stderr_path,
-        },
+    apply_log_assessment(
+        &mut assessment,
+        &prepared.stdout_path,
+        &prepared.stderr_path,
         options,
-        &assessment,
-        success,
-        elapsed_ms,
-    )?;
+    );
+    apply_integrity_assessment(
+        &mut assessment,
+        &prepared.artifact_path,
+        &prepared.artifact_hash,
+    );
+    assessment.success = assessment.failure_kind.is_none();
+    assessment.elapsed_ms = elapsed_ms;
+    write_launch_manifest(prepared.manifest_input(), options, &assessment)?;
 
     Ok(LaunchOutcome {
-        success,
-        artifact_path,
-        manifest_path,
+        success: assessment.success,
+        artifact_path: prepared.artifact_path,
+        manifest_path: prepared.manifest_path,
         failure_kind: assessment.failure_kind,
         message: assessment.message,
     })
+}
+
+struct PreparedLaunch {
+    artifact_path: PathBuf,
+    manifest_path: PathBuf,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+    artifact_hash: String,
+    artifact_size: u64,
+}
+
+impl PreparedLaunch {
+    fn manifest_input(&self) -> ManifestInput<'_> {
+        ManifestInput {
+            manifest_path: &self.manifest_path,
+            artifact_path: &self.artifact_path,
+            artifact_hash: &self.artifact_hash,
+            artifact_size: self.artifact_size,
+            stdout_path: &self.stdout_path,
+            stderr_path: &self.stderr_path,
+        }
+    }
+}
+
+fn prepare_launch(options: &LaunchOptions) -> Result<(PreparedLaunch, fs::File, fs::File), String> {
+    let artifact_path = prepare_artifact_path(&options.artifact)?;
+    let work_dir_path = prepare_work_dir(&options.work_dir)?;
+    let stem = artifact_stem(&artifact_path, "artifact");
+    let manifest_path = work_dir_path.join(format!("{stem}.launch-manifest.json"));
+    let stdout_path = work_dir_path.join(format!("{stem}.launch.stdout.txt"));
+    let stderr_path = work_dir_path.join(format!("{stem}.launch.stderr.txt"));
+    reject_existing_outputs([&manifest_path, &stdout_path, &stderr_path])?;
+    prepare_launch_evidence(artifact_path, manifest_path, stdout_path, stderr_path)
+}
+
+fn prepare_launch_evidence(
+    artifact_path: PathBuf,
+    manifest_path: PathBuf,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+) -> Result<(PreparedLaunch, fs::File, fs::File), String> {
+    let artifact_hash = sha256_file(&artifact_path)
+        .map_err(|error| format!("failed to hash launch artifact: {error}"))?;
+    let artifact_size = fs::metadata(&artifact_path)
+        .map_err(|error| format!("failed to inspect launch artifact: {error}"))?
+        .len();
+    let stdout_log = create_new_file(&stdout_path)
+        .map_err(|error| format!("failed to create launch stdout log: {error}"))?;
+    let stderr_log = create_new_file(&stderr_path)
+        .map_err(|error| format!("failed to create launch stderr log: {error}"))?;
+    let prepared = PreparedLaunch {
+        artifact_path,
+        manifest_path,
+        stdout_path,
+        stderr_path,
+        artifact_hash,
+        artifact_size,
+    };
+    Ok((prepared, stdout_log, stderr_log))
 }
 
 struct ManifestInput<'a> {
@@ -162,10 +199,17 @@ fn write_launch_manifest(
     input: ManifestInput<'_>,
     options: &LaunchOptions,
     assessment: &LaunchAssessment,
-    success: bool,
-    elapsed_ms: u64,
 ) -> Result<(), String> {
-    let manifest = LaunchManifest {
+    let manifest = build_launch_manifest(&input, options, assessment);
+    write_manifest_json(input.manifest_path, &manifest)
+}
+
+fn build_launch_manifest(
+    input: &ManifestInput<'_>,
+    options: &LaunchOptions,
+    assessment: &LaunchAssessment,
+) -> LaunchManifest {
+    LaunchManifest {
         schema_version: 1,
         generated_at_unix_seconds: unix_seconds(),
         lucia_version: env!("CARGO_PKG_VERSION"),
@@ -189,20 +233,27 @@ fn write_launch_manifest(
             stderr_path: input.stderr_path.to_string_lossy().into_owned(),
         },
         result: ResultProvenance {
-            status: if success { "success" } else { "failure" },
+            status: if assessment.success {
+                "success"
+            } else {
+                "failure"
+            },
             outcome: assessment.outcome,
             failure_kind: assessment.failure_kind.clone(),
             exit_code: assessment.exit_code,
             timed_out: assessment.timed_out,
             timeout_seconds: options.timeout_seconds,
-            elapsed_ms,
+            elapsed_ms: assessment.elapsed_ms,
             message: assessment.message.clone(),
         },
-    };
-    let manifest_json = serde_json::to_string_pretty(&manifest)
+    }
+}
+
+fn write_manifest_json(path: &Path, manifest: &LaunchManifest) -> Result<(), String> {
+    let manifest_json = serde_json::to_string_pretty(manifest)
         .map_err(|error| format!("failed to serialize launch manifest: {error}"))?;
     write_new_file(
-        input.manifest_path,
+        path,
         format!(
             "{manifest_json}
 "
@@ -236,6 +287,8 @@ struct LaunchAssessment {
     message: Option<String>,
     exit_code: Option<i32>,
     timed_out: bool,
+    success: bool,
+    elapsed_ms: u64,
 }
 
 fn assess_capture(capture: CaptureOutcome, timeout_seconds: u64) -> LaunchAssessment {
@@ -246,6 +299,8 @@ fn assess_capture(capture: CaptureOutcome, timeout_seconds: u64) -> LaunchAssess
             message: None,
             exit_code: status.code(),
             timed_out: false,
+            success: false,
+            elapsed_ms: 0,
         },
         CaptureOutcome::Timeout { status } => LaunchAssessment {
             outcome: "timeout",
@@ -255,6 +310,8 @@ fn assess_capture(capture: CaptureOutcome, timeout_seconds: u64) -> LaunchAssess
             )),
             exit_code: status.as_ref().and_then(ExitStatus::code),
             timed_out: true,
+            success: false,
+            elapsed_ms: 0,
         },
         CaptureOutcome::LaunchFailed { error } => LaunchAssessment {
             outcome: "launch_failure",
@@ -264,6 +321,8 @@ fn assess_capture(capture: CaptureOutcome, timeout_seconds: u64) -> LaunchAssess
             )),
             exit_code: None,
             timed_out: false,
+            success: false,
+            elapsed_ms: 0,
         },
     }
 }
@@ -320,76 +379,6 @@ fn apply_integrity_assessment(
             assessment.message = Some(format!(
                 "failed to rehash launch artifact after exit: {error}"
             ));
-        }
-    }
-}
-
-const LOG_DIAGNOSTIC_PREFIX_BYTES: u64 = 8 * 1024;
-
-struct LogDiagnostics {
-    stdout_prefix: Vec<u8>,
-    stderr_prefix: Vec<u8>,
-    stdout_matches_expected: Option<bool>,
-    read_error: Option<String>,
-}
-
-fn collect_log_diagnostics(
-    stdout_path: &Path,
-    stderr_path: &Path,
-    expected_stdout: Option<&str>,
-) -> LogDiagnostics {
-    let mut read_error = None;
-    let stdout_prefix = read_log_prefix(stdout_path).unwrap_or_else(|error| {
-        read_error.get_or_insert_with(|| format!("failed to read launch stdout log: {error}"));
-        Vec::new()
-    });
-    let stderr_prefix = read_log_prefix(stderr_path).unwrap_or_else(|error| {
-        read_error.get_or_insert_with(|| format!("failed to read launch stderr log: {error}"));
-        Vec::new()
-    });
-    let stdout_matches_expected = expected_stdout.map(|expected| {
-        file_contents_equal(stdout_path, expected.as_bytes()).unwrap_or_else(|error| {
-            read_error
-                .get_or_insert_with(|| format!("failed to compare launch stdout log: {error}"));
-            false
-        })
-    });
-
-    LogDiagnostics {
-        stdout_prefix,
-        stderr_prefix,
-        stdout_matches_expected,
-        read_error,
-    }
-}
-
-fn read_log_prefix(path: &Path) -> io::Result<Vec<u8>> {
-    let mut contents = Vec::new();
-    fs::File::open(path)?
-        .take(LOG_DIAGNOSTIC_PREFIX_BYTES)
-        .read_to_end(&mut contents)?;
-    Ok(contents)
-}
-
-fn file_contents_equal(path: &Path, expected: &[u8]) -> io::Result<bool> {
-    let mut file = fs::File::open(path)?;
-    let mut buffer = [0_u8; 8 * 1024];
-    let mut offset = 0;
-
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(offset == expected.len());
-        }
-
-        let remaining = expected.len().saturating_sub(offset);
-        let comparable = read.min(remaining);
-        if buffer[..comparable] != expected[offset..offset + comparable] {
-            return Ok(false);
-        }
-        offset += comparable;
-        if comparable < read {
-            return Ok(false);
         }
     }
 }

@@ -63,6 +63,50 @@ fn manifest_json(work_dir: &Path) -> Value {
     .expect("manifest should be valid JSON")
 }
 
+fn assert_result_classification(
+    manifest: &Value,
+    status: &str,
+    outcome: &str,
+    failure_kind: Option<&str>,
+) {
+    assert_eq!(manifest["result"]["status"], status);
+    assert_eq!(manifest["result"]["outcome"], outcome);
+    assert_eq!(manifest["result"]["failure_kind"].as_str(), failure_kind);
+}
+
+fn assert_result_execution(manifest: &Value, exit_code: Option<i64>, timed_out: bool) {
+    assert_eq!(manifest["result"]["exit_code"].as_i64(), exit_code);
+    assert_eq!(manifest["result"]["timed_out"], timed_out);
+}
+
+fn assert_timeout_execution(manifest: &Value) {
+    assert_eq!(manifest["result"]["timed_out"], true);
+}
+
+fn assert_schema_and_timing(manifest: &Value) {
+    assert_eq!(manifest["schema_version"], 1);
+    assert!(manifest["result"]["elapsed_ms"].as_u64().is_some());
+}
+
+fn assert_artifact_contract(manifest: &Value) {
+    assert!(manifest["artifact"]["size_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        manifest["artifact"]["sha256"].as_str().map(str::len),
+        Some(64)
+    );
+}
+
+fn assert_command_contract(manifest: &Value) {
+    assert_eq!(manifest["command"]["uses_shell"], false);
+    assert_eq!(manifest["command"]["elevation_requested"], false);
+}
+
+fn assert_timeout_logs_exist(work_dir: &Path) {
+    assert!(manifest_path(work_dir).exists());
+    assert!(stdout_path(work_dir).exists());
+    assert!(stderr_path(work_dir).exists());
+}
+
 #[test]
 fn windows_smoke_launch_captures_fixture_output_and_success() {
     let test_dir = TestDir::new("launch", "smoke");
@@ -91,19 +135,11 @@ fn windows_smoke_launch_captures_fixture_output_and_success() {
     );
 
     let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["schema_version"], 1);
-    assert!(manifest["artifact"]["size_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(manifest["command"]["uses_shell"], false);
-    assert_eq!(manifest["command"]["elevation_requested"], false);
-    assert_eq!(manifest["result"]["status"], "success");
-    assert_eq!(manifest["result"]["outcome"], "completed");
-    assert_eq!(manifest["result"]["exit_code"], 0);
-    assert_eq!(manifest["result"]["timed_out"], false);
-    assert!(manifest["result"]["elapsed_ms"].as_u64().is_some());
-    assert_eq!(
-        manifest["artifact"]["sha256"].as_str().map(str::len),
-        Some(64)
-    );
+    assert_schema_and_timing(&manifest);
+    assert_artifact_contract(&manifest);
+    assert_command_contract(&manifest);
+    assert_result_classification(&manifest, "success", "completed", None);
+    assert_result_execution(&manifest, Some(0), false);
 }
 
 #[test]
@@ -131,11 +167,8 @@ fn nonzero_exit_is_completed_failure_with_actionable_diagnostics() {
     );
 
     let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["result"]["status"], "failure");
-    assert_eq!(manifest["result"]["outcome"], "completed");
-    assert_eq!(manifest["result"]["failure_kind"], "exit_nonzero");
-    assert_eq!(manifest["result"]["exit_code"], 7);
-    assert_eq!(manifest["result"]["timed_out"], false);
+    assert_result_classification(&manifest, "failure", "completed", Some("exit_nonzero"));
+    assert_result_execution(&manifest, Some(7), false);
 }
 
 #[test]
@@ -154,10 +187,8 @@ fn invalid_executable_is_launch_failure_with_diagnostics() {
         stderr_text(&output)
     );
     let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["result"]["status"], "failure");
-    assert_eq!(manifest["result"]["outcome"], "launch_failure");
-    assert_eq!(manifest["result"]["failure_kind"], "spawn_failed");
-    assert_eq!(manifest["result"]["timed_out"], false);
+    assert_result_classification(&manifest, "failure", "launch_failure", Some("spawn_failed"));
+    assert_result_execution(&manifest, None, false);
 }
 
 #[test]
@@ -181,14 +212,10 @@ fn timeout_is_distinguished_and_recorded() {
     );
 
     let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["result"]["status"], "failure");
-    assert_eq!(manifest["result"]["outcome"], "timeout");
-    assert_eq!(manifest["result"]["failure_kind"], "timeout");
-    assert_eq!(manifest["result"]["timed_out"], true);
+    assert_result_classification(&manifest, "failure", "timeout", Some("timeout"));
+    assert_timeout_execution(&manifest);
     assert_eq!(manifest["result"]["timeout_seconds"], 1);
-    assert!(manifest_path(&work_dir).exists());
-    assert!(stdout_path(&work_dir).exists());
-    assert!(stderr_path(&work_dir).exists());
+    assert_timeout_logs_exist(&work_dir);
 }
 
 #[cfg(windows)]
@@ -214,7 +241,9 @@ fn assert_process_tree_timeout(test_name: &str, marker_name: &str, parent_hangs:
     let work_dir = work_dir(&test_dir);
     let marker = test_dir.path().join(marker_name);
     let marker_value = marker.to_string_lossy().into_owned();
+    let artifact_value = artifact.to_string_lossy().into_owned();
     let mut environment = vec![
+        ("LUCIA_LAUNCH_FIXTURE_PROGRAM", artifact_value.as_str()),
         ("LUCIA_LAUNCH_FIXTURE_SPAWN_HANGING_CHILD", "1"),
         (
             "LUCIA_LAUNCH_FIXTURE_CHILD_DELAYED_WRITE",

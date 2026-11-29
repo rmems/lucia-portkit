@@ -31,10 +31,9 @@ fn run() -> i32 {
 }
 
 fn spawn_hanging_child() {
-    // nosemgrep
-    let mut child = process::Command::new(
-        env::current_exe().expect("fixture should resolve its own executable"),
-    );
+    let program = env::var_os("LUCIA_LAUNCH_FIXTURE_PROGRAM")
+        .expect("process-tree fixture requires LUCIA_LAUNCH_FIXTURE_PROGRAM");
+    let mut child = process::Command::new(program);
     child
         .env_remove("LUCIA_LAUNCH_FIXTURE_SPAWN_HANGING_CHILD")
         .env_remove("LUCIA_LAUNCH_FIXTURE_CHILD_DELAYED_WRITE")
