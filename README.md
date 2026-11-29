@@ -65,7 +65,7 @@ Launch evidence is deterministic inside the work directory: `<artifact-stem>.lau
 
 ### Remaining for v0.1
 
-The v0.1 end-to-end fixture must still be regenerated reproducibly and proven from a clean Windows CI runner. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
+The v0.1 end-to-end workflow must still be proven from a clean Windows CI runner. The synthetic fixture is reproducible from its deterministic generator; the remaining evidence gap is clean-runner validation, conversion, launch, and expected-output verification without proprietary inputs. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
 
 The backend is never downloaded automatically by the conversion pipeline. The operator or CI environment must install or select it explicitly.
 
