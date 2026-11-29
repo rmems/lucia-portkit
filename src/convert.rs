@@ -268,21 +268,35 @@ fn create_conversion_lock(lock_path: &Path, stem: &str) -> Result<(), String> {
 }
 
 fn verify_publication_support(paths: &ConversionPaths, stem: &str) -> Result<(), String> {
-    let probe_path = paths
-        .lock
-        .with_file_name(format!(".{stem}.{}.publish-probe", std::process::id()));
-    match fs::hard_link(&paths.lock, &probe_path) {
-        Ok(()) => match fs::remove_file(&probe_path) {
+    let probe_source = paths.lock.with_file_name(format!(
+        ".{stem}.{}.publish-probe-source",
+        std::process::id()
+    ));
+    let probe_target = paths.lock.with_file_name(format!(
+        ".{stem}.{}.publish-probe-target",
+        std::process::id()
+    ));
+    if let Err(error) = create_new_file(&probe_source) {
+        let _ = fs::remove_file(&paths.lock);
+        return Err(format!(
+            "failed to create publication capability probe '{}': {error}",
+            probe_source.display()
+        ));
+    }
+    match move_file_no_replace(&probe_source, &probe_target) {
+        Ok(()) => match fs::remove_file(&probe_target) {
             Ok(()) => Ok(()),
             Err(error) => {
                 let _ = fs::remove_file(&paths.lock);
                 Err(format!(
                     "failed to remove publication capability probe '{}': {error}",
-                    probe_path.display()
+                    probe_target.display()
                 ))
             }
         },
         Err(error) => {
+            let _ = fs::remove_file(&probe_source);
+            let _ = fs::remove_file(&probe_target);
             let _ = fs::remove_file(&paths.lock);
             Err(format!(
                 "work directory '{}' does not support the no-clobber publication required for atomic conversion output: {error}",
@@ -631,6 +645,25 @@ fn run_backend_process(
     }))
 }
 
+#[cfg(windows)]
+fn move_file_no_replace(source: &Path, target: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::HSTRING;
+
+    let source = HSTRING::from(source);
+    let target = HSTRING::from(target);
+    // SAFETY: both paths are owned UTF-16 strings that remain alive for the call, and
+    // omitting MOVEFILE_REPLACE_EXISTING makes the operation fail instead of clobbering.
+    unsafe { MoveFileExW(&source, &target, MOVE_FILE_FLAGS(0)) }
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+#[cfg(not(windows))]
+fn move_file_no_replace(source: &Path, target: &Path) -> io::Result<()> {
+    fs::hard_link(source, target)?;
+    fs::remove_file(source)
+}
+
 fn read_log_prefix(path: &Path) -> io::Result<Vec<u8>> {
     read_log_bytes(path, LOG_DIAGNOSTIC_PREFIX_BYTES)
 }
@@ -715,23 +748,12 @@ fn publish_output_artifact(
         assessment.fail("output_publish_failed", error);
         return;
     }
-    if let Err(error) = fs::hard_link(&prepared.partial_output_path, &prepared.output_path) {
+    if let Err(error) = move_file_no_replace(&prepared.partial_output_path, &prepared.output_path) {
         assessment.fail(
             "output_publish_failed",
             format!(
                 "failed to publish converted artifact '{}' without replacing an existing artifact: {error}",
                 prepared.output_path.display()
-            ),
-        );
-        return;
-    }
-    if let Err(error) = fs::remove_file(&prepared.partial_output_path) {
-        let _ = fs::remove_file(&prepared.output_path);
-        assessment.fail(
-            "output_publish_failed",
-            format!(
-                "failed to remove temporary converted artifact '{}': {error}; final artifact was rolled back",
-                prepared.partial_output_path.display()
             ),
         );
         return;
