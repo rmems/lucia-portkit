@@ -12,6 +12,7 @@ Lucia PortKit is an orchestration and evidence harness. It is not a PS5 translat
 | --- | --- | --- |
 | Rust CLI input validation | Implemented; validates explicit input and work-directory paths without invoking a backend | [#2](https://github.com/rmems/lucia-portkit/issues/2) |
 | AnyPS5 conversion pipeline and provenance manifest | Implemented for a pinned external relinker; tested with a synthetic fixture and stub failure cases | [#3](https://github.com/rmems/lucia-portkit/issues/3) |
+| Synthetic fixture reproducibility | Implemented deterministic generator with expected-hash regression coverage and a focused Windows CI job | [#11](https://github.com/rmems/lucia-portkit/issues/11) |
 | Converted-fixture launch diagnostics | Implemented for direct no-shell launch with stdout/stderr, exit, elapsed-time, and timeout evidence | [#4](https://github.com/rmems/lucia-portkit/issues/4) |
 | Clean Windows CI workflow | Not implemented | [#5](https://github.com/rmems/lucia-portkit/issues/5) |
 | GTA VI first boot research | Blocked on v0.1 and suitable lawful inputs | [#6](https://github.com/rmems/lucia-portkit/issues/6) |
@@ -60,11 +61,11 @@ lucia-portkit launch --artifact ".\work dir\fixture input.converted.exe" --work-
 
 Launch evidence is deterministic inside the work directory: `<artifact-stem>.launch-manifest.json` plus stdout/stderr logs. The versioned manifest records the artifact path, SHA-256 and size, direct command shape, timeout limit, elapsed time, exit status when available, outcome (`completed`, `timeout`, or `launch_failure`), failure classification, and optional expected stdout. Existing launch logs or manifests are rejected rather than overwritten. A nonzero exit is a completed run but a failed launch result; timeout and spawn failure are separate outcomes. On Windows, Lucia assigns the artifact to a kill-on-close job object so descendant processes do not outlive either completion or timeout. The synthetic converted fixture's expected smoke output is `Transferring control to ELF entry point` followed by a newline.
 
-`tests/fixtures/lucia-minimal.elf` is the redistributable synthetic v0.1 fixture. It contains no Sony, game, firmware, key, SDK, or upstream project material. It exercises orchestration only; it is not a game and is not boot evidence.
+`tests/fixtures/lucia-minimal.elf` is the redistributable synthetic v0.1 fixture. It contains no Sony, game, firmware, key, SDK, or upstream project material. It exercises orchestration only; it is not a game and is not boot evidence. `tests/fixtures/README.md` documents the deterministic regeneration command, Rust tool version, expected SHA-256, and focused Windows CI drift check.
 
 ### Remaining for v0.1
 
-The v0.1 end-to-end fixture must still be regenerated reproducibly and proven from a clean Windows CI runner. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
+The v0.1 end-to-end workflow must still be proven from a clean Windows CI runner. The synthetic fixture is reproducible from its deterministic generator; the remaining evidence gap is clean-runner validation, conversion, launch, and expected-output verification without proprietary inputs. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
 
 The backend is never downloaded automatically by the conversion pipeline. The operator or CI environment must install or select it explicitly.
 
