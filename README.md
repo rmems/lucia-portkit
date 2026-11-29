@@ -6,12 +6,12 @@ Lucia PortKit is an orchestration and evidence harness. It is not a PS5 translat
 
 ## What works today
 
-**Nothing is converted, booted, or playable yet.** The repository currently contains project documentation, licensing, and CLI input validation only.
+**Nothing is launched, booted, or playable yet.** Conversion orchestration exists, but conversion evidence alone never implies launch, boot, or gameplay.
 
 | Area | Status today | Tracking |
 | --- | --- | --- |
 | Rust CLI input validation | Implemented; validates explicit input and work-directory paths without invoking a backend | [#2](https://github.com/rmems/lucia-portkit/issues/2) |
-| AnyPS5 conversion pipeline and provenance manifest | Not implemented | [#3](https://github.com/rmems/lucia-portkit/issues/3) |
+| AnyPS5 conversion pipeline and provenance manifest | Implemented for a pinned external relinker; tested with a synthetic fixture and stub failure cases | [#3](https://github.com/rmems/lucia-portkit/issues/3) |
 | Converted-fixture launch diagnostics | Not implemented | [#4](https://github.com/rmems/lucia-portkit/issues/4) |
 | Clean Windows CI workflow | Not implemented | [#5](https://github.com/rmems/lucia-portkit/issues/5) |
 | GTA VI first boot research | Blocked on v0.1 and suitable lawful inputs | [#6](https://github.com/rmems/lucia-portkit/issues/6) |
@@ -42,11 +42,21 @@ The `validate` command accepts an explicit input path and work-directory path. T
 lucia-portkit validate --input ".\fixture input.elf" --work-dir ".\work dir"
 ```
 
-No conversion input is supported yet because the conversion pipeline does not exist.
+The `convert` command accepts the same input contract plus an explicitly selected AnyPS5 relinker executable and expected backend revision:
 
-### Planned for v0.1
+```powershell
+lucia-portkit convert --input ".\fixture input.elf" --work-dir ".\work dir" --backend "C:\tools\anyps5\relinker-v0.1.5.exe" --backend-revision "62bd7dd61e2b8a7a59262c4c145edff549bae5b9"
+```
 
-The v0.1 end-to-end fixture must be redistributable and suitable for public CI. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
+Lucia validates input, backend, and output paths before launching the backend. It then checks `relinker --version` before conversion. The backend runs as a direct external process with `--windows --skip-sce-module --no-patches`; no shell, downloader, copied upstream source, linked upstream library, or automatically discovered patch file is used. `--backend-revision` must be a 7-to-40-character hexadecimal commit revision, not a branch or tag name. The current conversion path is fixture-oriented and does not yet support bundled-module layouts needed by real applications. Conversion artifacts are deterministic inside the work directory, and existing output, log, or manifest files are rejected rather than overwritten.
+
+A successful conversion writes `<input-stem>.converted.exe` plus `<input-stem>.conversion-manifest.json` and stdout/stderr logs. The manifest schema is versioned with `schema_version: 1` and records the expected and reported backend revision, executable path and SHA-256, input and output paths/hashes/sizes, command arguments, result, failure classification, elapsed time, and whether the backend was declared a test stub with `--stub-backend`.
+
+`tests/fixtures/lucia-minimal.elf` is the redistributable synthetic v0.1 fixture. It contains no Sony, game, firmware, key, SDK, or upstream project material. It exercises orchestration only; it is not a game and is not boot evidence.
+
+### Remaining for v0.1
+
+The v0.1 end-to-end fixture must still be launched and proven from a clean Windows CI runner. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
 
 The backend is never downloaded automatically by the conversion pipeline. The operator or CI environment must install or select it explicitly.
 
@@ -101,9 +111,9 @@ AnyPS5 is GPL-2.0-only. Lucia PortKit's original Rust code is Apache-2.0. To kee
 - credit both upstream projects;
 - review licensing and distribution requirements before changing any of these rules.
 
-The initial reference backend is AnyPS5 [`v0.1.5`](https://github.com/boykopovar/AnyPS5/releases/tag/v0.1.5), because it has published release artifacts. GTAVI-Recomp's comparison pin is AnyPS5 commit [`15826135019b8c7de27f42661a850a1dd9750932`](https://github.com/boykopovar/AnyPS5/tree/15826135019b8c7de27f42661a850a1dd9750932); use that only when exact comparability with GTAVI-Recomp's measurements is required. Never use a floating `main` revision as a reproducibility pin.
+The initial reference backend is AnyPS5 [`v0.1.5`](https://github.com/boykopovar/AnyPS5/releases/tag/v0.1.5), because it has published release artifacts. That release's `relinker --version` reports the immutable source revision `62bd7dd`; the full tag commit is [`62bd7dd61e2b8a7a59262c4c145edff549bae5b9`](https://github.com/boykopovar/AnyPS5/tree/62bd7dd61e2b8a7a59262c4c145edff549bae5b9). Pass the full commit or an unambiguous hexadecimal prefix as `--backend-revision` when using that release. GTAVI-Recomp's comparison pin is AnyPS5 commit [`15826135019b8c7de27f42661a850a1dd9750932`](https://github.com/boykopovar/AnyPS5/tree/15826135019b8c7de27f42661a850a1dd9750932); use that only when exact comparability with GTAVI-Recomp's measurements is required. Never use a floating `main` revision as a reproducibility pin.
 
-Every conversion manifest must identify the backend tag or commit, executable path, executable hash when available, input hash, output hash, command result, and whether the backend was real or a stub.
+Every conversion manifest identifies the expected and reported backend revision, executable path, executable hash when available, input hash, output hash when produced, command result, and whether the backend was real or a declared stub.
 
 ## CI and artifact rules
 

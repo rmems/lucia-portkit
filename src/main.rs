@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use lucia_portkit::convert::{ConvertOptions, convert};
+use lucia_portkit::validate::validate_paths;
 use std::env;
 use std::ffi::OsString;
-use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 
 const USAGE: &str = "Usage:
   lucia-portkit validate --input <INPUT> --work-dir <DIR>
+  lucia-portkit convert --input <INPUT> --work-dir <DIR> --backend <RELINKER> --backend-revision <REV> [--stub-backend]
   lucia-portkit --help
 
-Validate a PS5 ELF input before any backend process is launched.";
+Validate a PS5 ELF input before any backend process is launched.
+Convert through a separately installed AnyPS5 relinker executable. Lucia never downloads the backend.";
 
 fn main() {
     process::exit(run(env::args_os().skip(1)));
@@ -40,6 +41,29 @@ where
                 1
             }
         },
+        Ok(ParseOutcome::Convert(options)) => match convert(&options) {
+            Ok(outcome) if outcome.success => {
+                println!("conversion: ok");
+                println!("output: {}", outcome.output_path.display());
+                println!("manifest: {}", outcome.manifest_path.display());
+                0
+            }
+            Ok(outcome) => {
+                eprintln!(
+                    "conversion error: {}",
+                    outcome
+                        .message
+                        .as_deref()
+                        .unwrap_or("conversion failed without a backend diagnostic")
+                );
+                eprintln!("manifest: {}", outcome.manifest_path.display());
+                1
+            }
+            Err(error) => {
+                eprintln!("conversion error: {error}");
+                1
+            }
+        },
         Err(error) => {
             eprintln!("error: {error}\n\n{USAGE}");
             2
@@ -51,6 +75,7 @@ where
 enum ParseOutcome {
     Help,
     Validate { input: PathBuf, work_dir: PathBuf },
+    Convert(ConvertOptions),
 }
 
 fn parse_args<I>(args: I) -> Result<ParseOutcome, String>
@@ -66,23 +91,27 @@ where
         return Ok(ParseOutcome::Help);
     }
 
-    if command != "validate" {
-        return Err(format!(
-            "unsupported command '{}'; expected 'validate'",
+    match command.to_string_lossy().as_ref() {
+        "validate" => parse_validate_args(&mut args),
+        "convert" => parse_convert_args(&mut args),
+        _ => Err(format!(
+            "unsupported command '{}'; expected 'validate' or 'convert'",
             command.to_string_lossy()
-        ));
+        )),
     }
+}
 
+fn parse_validate_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseOutcome, String> {
     let mut input = None;
     let mut work_dir = None;
 
     while let Some(argument) = args.next() {
         if argument == "--input" {
-            input = Some(PathBuf::from(take_value(&mut args, "--input")?));
+            input = Some(PathBuf::from(take_value(args, "--input")?));
         } else if let Some(value) = inline_value(&argument, "--input") {
             input = Some(PathBuf::from(value));
         } else if argument == "--work-dir" {
-            work_dir = Some(PathBuf::from(take_value(&mut args, "--work-dir")?));
+            work_dir = Some(PathBuf::from(take_value(args, "--work-dir")?));
         } else if let Some(value) = inline_value(&argument, "--work-dir") {
             work_dir = Some(PathBuf::from(value));
         } else if argument == "--help" || argument == "-h" {
@@ -101,6 +130,64 @@ where
     Ok(ParseOutcome::Validate { input, work_dir })
 }
 
+fn parse_convert_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseOutcome, String> {
+    let mut input = None;
+    let mut work_dir = None;
+    let mut backend = None;
+    let mut backend_revision = None;
+    let mut stub_backend = false;
+
+    while let Some(argument) = args.next() {
+        if argument == "--input" {
+            input = Some(PathBuf::from(take_value(args, "--input")?));
+        } else if let Some(value) = inline_value(&argument, "--input") {
+            input = Some(PathBuf::from(value));
+        } else if argument == "--work-dir" {
+            work_dir = Some(PathBuf::from(take_value(args, "--work-dir")?));
+        } else if let Some(value) = inline_value(&argument, "--work-dir") {
+            work_dir = Some(PathBuf::from(value));
+        } else if argument == "--backend" {
+            backend = Some(PathBuf::from(take_value(args, "--backend")?));
+        } else if let Some(value) = inline_value(&argument, "--backend") {
+            backend = Some(PathBuf::from(value));
+        } else if argument == "--backend-revision" {
+            backend_revision = Some(
+                take_value(args, "--backend-revision")?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        } else if let Some(value) = inline_value(&argument, "--backend-revision") {
+            backend_revision = Some(value.to_string_lossy().into_owned());
+        } else if argument == "--stub-backend" {
+            stub_backend = true;
+        } else if argument == "--help" || argument == "-h" {
+            return Ok(ParseOutcome::Help);
+        } else {
+            return Err(format!(
+                "unexpected argument '{}'",
+                argument.to_string_lossy()
+            ));
+        }
+    }
+
+    let input = input.ok_or_else(|| "missing required --input <INPUT>".to_owned())?;
+    let work_dir = work_dir.ok_or_else(|| "missing required --work-dir <DIR>".to_owned())?;
+    let backend = backend.ok_or_else(|| "missing required --backend <RELINKER>".to_owned())?;
+    let backend_revision =
+        backend_revision.ok_or_else(|| "missing required --backend-revision <REV>".to_owned())?;
+    if backend_revision.trim().is_empty() {
+        return Err("--backend-revision must not be empty".to_owned());
+    }
+
+    Ok(ParseOutcome::Convert(ConvertOptions {
+        input,
+        work_dir,
+        backend,
+        backend_revision,
+        stub_backend,
+    }))
+}
+
 fn take_value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString, String> {
     args.next()
         .ok_or_else(|| format!("missing value for {flag}"))
@@ -112,121 +199,6 @@ fn inline_value(argument: &OsString, flag: &str) -> Option<OsString> {
         .strip_prefix(flag)
         .and_then(|rest| rest.strip_prefix('='))
         .map(OsString::from)
-}
-
-#[derive(Debug)]
-struct ValidationReport {
-    input_path: PathBuf,
-    work_dir_path: PathBuf,
-    input_size_bytes: u64,
-}
-
-#[derive(Debug)]
-struct ValidationError(String);
-
-impl fmt::Display for ValidationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-fn validate_paths(input: &Path, work_dir: &Path) -> Result<ValidationReport, ValidationError> {
-    let input_metadata = fs::metadata(input).map_err(|error| input_metadata_error(input, error))?;
-
-    if !input_metadata.is_file() {
-        return Err(ValidationError(format!(
-            "input '{}' is not a regular file",
-            input.display()
-        )));
-    }
-
-    if input_metadata.len() == 0 {
-        return Err(ValidationError(format!(
-            "input '{}' is empty",
-            input.display()
-        )));
-    }
-
-    let extension = input
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_lowercase);
-    if !matches!(extension.as_deref(), Some("elf" | "bin")) {
-        return Err(ValidationError(format!(
-            "unsupported input extension for '{}'; expected a PS5 ELF executable with .elf or .bin extension",
-            input.display()
-        )));
-    }
-
-    let mut input_file = File::open(input).map_err(|error| {
-        ValidationError(format!(
-            "failed to open input '{}': {error}",
-            input.display()
-        ))
-    })?;
-    let mut magic = [0_u8; 4];
-    input_file.read_exact(&mut magic).map_err(|error| {
-        ValidationError(format!(
-            "failed to read input '{}': {error}",
-            input.display()
-        ))
-    })?;
-    if magic != *b"\x7fELF" {
-        return Err(ValidationError(format!(
-            "input '{}' is not an ELF executable",
-            input.display()
-        )));
-    }
-
-    let work_dir_metadata = fs::metadata(work_dir).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            ValidationError(format!(
-                "work directory '{}' does not exist",
-                work_dir.display()
-            ))
-        } else {
-            ValidationError(format!(
-                "failed to inspect work directory '{}': {error}",
-                work_dir.display()
-            ))
-        }
-    })?;
-    if !work_dir_metadata.is_dir() {
-        return Err(ValidationError(format!(
-            "work directory '{}' is not a directory",
-            work_dir.display()
-        )));
-    }
-
-    let input_path = fs::canonicalize(input).map_err(|error| {
-        ValidationError(format!(
-            "failed to canonicalize input '{}': {error}",
-            input.display()
-        ))
-    })?;
-    let work_dir_path = fs::canonicalize(work_dir).map_err(|error| {
-        ValidationError(format!(
-            "failed to canonicalize work directory '{}': {error}",
-            work_dir.display()
-        ))
-    })?;
-
-    Ok(ValidationReport {
-        input_path,
-        work_dir_path,
-        input_size_bytes: input_metadata.len(),
-    })
-}
-
-fn input_metadata_error(input: &Path, error: io::Error) -> ValidationError {
-    if error.kind() == io::ErrorKind::NotFound {
-        ValidationError(format!("input '{}' does not exist", input.display()))
-    } else {
-        ValidationError(format!(
-            "failed to inspect input '{}': {error}",
-            input.display()
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -251,7 +223,33 @@ mod tests {
                 assert_eq!(input, PathBuf::from("input file.elf"));
                 assert_eq!(work_dir, PathBuf::from("work dir"));
             }
-            ParseOutcome::Help => panic!("expected validate command"),
+            _ => panic!("expected validate command"),
+        }
+    }
+
+    #[test]
+    fn parses_convert_command() {
+        let parsed = parse_args([
+            OsString::from("convert"),
+            OsString::from("--input=input file.elf"),
+            OsString::from("--work-dir=work dir"),
+            OsString::from("--backend"),
+            OsString::from("backend dir/relinker.exe"),
+            OsString::from("--backend-revision"),
+            OsString::from("62bd7dd"),
+            OsString::from("--stub-backend"),
+        ])
+        .expect("convert command should parse");
+
+        match parsed {
+            ParseOutcome::Convert(options) => {
+                assert_eq!(options.input, PathBuf::from("input file.elf"));
+                assert_eq!(options.work_dir, PathBuf::from("work dir"));
+                assert_eq!(options.backend, PathBuf::from("backend dir/relinker.exe"));
+                assert_eq!(options.backend_revision, "62bd7dd");
+                assert!(options.stub_backend);
+            }
+            _ => panic!("expected convert command"),
         }
     }
 
