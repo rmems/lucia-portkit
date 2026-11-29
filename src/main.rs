@@ -207,6 +207,17 @@ fn parse_validate_args(args: &mut impl Iterator<Item = OsString>) -> Result<Pars
     Ok(ParseOutcome::Validate { input, work_dir })
 }
 
+enum ConvertArgument {
+    Input(OsString),
+    WorkDir(OsString),
+    Backend(OsString),
+    BackendRevision(String),
+    StubBackend,
+    VersionTimeout(u64),
+    ConversionTimeout(u64),
+    Help,
+}
+
 fn parse_convert_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseOutcome, String> {
     let mut input = None;
     let mut work_dir = None;
@@ -217,42 +228,76 @@ fn parse_convert_args(args: &mut impl Iterator<Item = OsString>) -> Result<Parse
     let mut conversion_timeout_seconds = DEFAULT_CONVERSION_TIMEOUT_SECONDS;
 
     while let Some(argument) = args.next() {
-        if argument == "--input" {
-            input = Some(PathBuf::from(take_value(args, "--input")?));
-        } else if let Some(value) = inline_value(&argument, "--input") {
-            input = Some(PathBuf::from(value));
-        } else if argument == "--work-dir" {
-            work_dir = Some(PathBuf::from(take_value(args, "--work-dir")?));
-        } else if let Some(value) = inline_value(&argument, "--work-dir") {
-            work_dir = Some(PathBuf::from(value));
-        } else if argument == "--backend" {
-            backend = Some(PathBuf::from(take_value(args, "--backend")?));
-        } else if let Some(value) = inline_value(&argument, "--backend") {
-            backend = Some(PathBuf::from(value));
-        } else if argument == "--backend-revision" {
-            backend_revision = Some(
-                take_value(args, "--backend-revision")?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        } else if let Some(value) = inline_value(&argument, "--backend-revision") {
-            backend_revision = Some(value.to_string_lossy().into_owned());
-        } else if argument == "--stub-backend" {
-            stub_backend = true;
-        } else if let Some(value) = option_value(args, &argument, "--version-timeout-seconds")? {
-            version_timeout_seconds = parse_timeout(&value, "--version-timeout-seconds")?;
-        } else if let Some(value) = option_value(args, &argument, "--conversion-timeout-seconds")? {
-            conversion_timeout_seconds = parse_timeout(&value, "--conversion-timeout-seconds")?;
-        } else if argument == "--help" || argument == "-h" {
-            return Ok(ParseOutcome::Help);
-        } else {
-            return Err(format!(
-                "unexpected argument '{}'",
-                argument.to_string_lossy()
-            ));
+        match parse_convert_argument(args, &argument)? {
+            ConvertArgument::Input(value) => input = Some(PathBuf::from(value)),
+            ConvertArgument::WorkDir(value) => work_dir = Some(PathBuf::from(value)),
+            ConvertArgument::Backend(value) => backend = Some(PathBuf::from(value)),
+            ConvertArgument::BackendRevision(value) => backend_revision = Some(value),
+            ConvertArgument::StubBackend => stub_backend = true,
+            ConvertArgument::VersionTimeout(value) => version_timeout_seconds = value,
+            ConvertArgument::ConversionTimeout(value) => conversion_timeout_seconds = value,
+            ConvertArgument::Help => return Ok(ParseOutcome::Help),
         }
     }
 
+    build_convert_outcome(
+        input,
+        work_dir,
+        backend,
+        backend_revision,
+        stub_backend,
+        version_timeout_seconds,
+        conversion_timeout_seconds,
+    )
+}
+
+fn parse_convert_argument(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+) -> Result<ConvertArgument, String> {
+    if let Some(value) = option_value(args, argument, "--input")? {
+        return Ok(ConvertArgument::Input(value));
+    }
+    if let Some(value) = option_value(args, argument, "--work-dir")? {
+        return Ok(ConvertArgument::WorkDir(value));
+    }
+    if let Some(value) = option_value(args, argument, "--backend")? {
+        return Ok(ConvertArgument::Backend(value));
+    }
+    if let Some(value) = option_value(args, argument, "--backend-revision")? {
+        return Ok(ConvertArgument::BackendRevision(
+            value.to_string_lossy().into_owned(),
+        ));
+    }
+    if let Some(value) = option_value(args, argument, "--version-timeout-seconds")? {
+        return parse_timeout(&value, "--version-timeout-seconds")
+            .map(ConvertArgument::VersionTimeout);
+    }
+    if let Some(value) = option_value(args, argument, "--conversion-timeout-seconds")? {
+        return parse_timeout(&value, "--conversion-timeout-seconds")
+            .map(ConvertArgument::ConversionTimeout);
+    }
+    if argument == "--stub-backend" {
+        return Ok(ConvertArgument::StubBackend);
+    }
+    if argument == "--help" || argument == "-h" {
+        return Ok(ConvertArgument::Help);
+    }
+    Err(format!(
+        "unexpected argument '{}'",
+        argument.to_string_lossy()
+    ))
+}
+
+fn build_convert_outcome(
+    input: Option<PathBuf>,
+    work_dir: Option<PathBuf>,
+    backend: Option<PathBuf>,
+    backend_revision: Option<String>,
+    stub_backend: bool,
+    version_timeout_seconds: u64,
+    conversion_timeout_seconds: u64,
+) -> Result<ParseOutcome, String> {
     let input = input.ok_or_else(|| "missing required --input <INPUT>".to_owned())?;
     let work_dir = work_dir.ok_or_else(|| "missing required --work-dir <DIR>".to_owned())?;
     let backend = backend.ok_or_else(|| "missing required --backend <RELINKER>".to_owned())?;

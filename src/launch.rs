@@ -5,7 +5,7 @@ use crate::evidence::{
     summarize_output, unix_seconds, write_new_file,
 };
 use crate::launch_logs::collect_log_diagnostics;
-use crate::process::{ProcessCaptureOutcome, run_process_capture};
+use crate::process::{ProcessCaptureConfig, ProcessCaptureOutcome, run_process_capture};
 use serde::Serialize;
 use std::fs;
 use std::io;
@@ -91,13 +91,13 @@ enum CaptureOutcome {
 pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
     let (prepared, stdout_log, stderr_log) = prepare_launch(options)?;
     let started = Instant::now();
-    let capture = match run_process_capture(
-        &prepared.artifact_path,
-        &[],
-        Duration::from_secs(options.timeout_seconds),
+    let capture = match run_process_capture(ProcessCaptureConfig {
+        program: &prepared.artifact_path,
+        args: &[],
+        timeout: Duration::from_secs(options.timeout_seconds),
         stdout_log,
         stderr_log,
-    ) {
+    }) {
         ProcessCaptureOutcome::Completed { status } => CaptureOutcome::Completed { status },
         ProcessCaptureOutcome::Timeout { status } => CaptureOutcome::Timeout { status },
         ProcessCaptureOutcome::SpawnFailed { error }

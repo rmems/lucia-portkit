@@ -4,7 +4,7 @@ use crate::evidence::{
     artifact_entry_exists, artifact_stem, create_new_file, elapsed_millis, sha256_file,
     summarize_output, unix_seconds, write_new_file,
 };
-use crate::process::{ProcessCaptureOutcome, run_process_capture};
+use crate::process::{ProcessCaptureConfig, ProcessCaptureOutcome, run_process_capture};
 use crate::validate::validate_paths;
 use serde::Serialize;
 use std::ffi::OsString;
@@ -172,46 +172,80 @@ struct PreparedConversion {
     conversion_args: Vec<OsString>,
 }
 
+struct ConversionPaths {
+    output: PathBuf,
+    partial_output: PathBuf,
+    manifest: PathBuf,
+    stdout: PathBuf,
+    stderr: PathBuf,
+    lock: PathBuf,
+}
+
 fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, String> {
     let validated = validate_paths(&options.input, &options.work_dir)
         .map_err(|error| format!("validation error: {error}"))?;
     let backend_path = prepare_backend_path(&options.backend)?;
     let stem = artifact_stem(&validated.input_path, "input");
-    let output_path = validated
-        .work_dir_path
-        .join(format!("{stem}.converted.exe"));
-    let partial_output_path = validated
-        .work_dir_path
-        .join(format!("{stem}.converted.partial.exe"));
-    let manifest_path = validated
-        .work_dir_path
-        .join(format!("{stem}.conversion-manifest.json"));
-    let stdout_path = validated
-        .work_dir_path
-        .join(format!("{stem}.conversion.stdout.txt"));
-    let stderr_path = validated
-        .work_dir_path
-        .join(format!("{stem}.conversion.stderr.txt"));
-    let lock_path = validated
-        .work_dir_path
-        .join(format!("{stem}.conversion.lock"));
-
-    for path in [
-        &output_path,
-        &partial_output_path,
-        &manifest_path,
-        &stdout_path,
-        &stderr_path,
-    ] {
-        reject_existing_conversion_artifact(path)?;
-    }
+    let paths = conversion_paths(&validated.work_dir_path, &stem);
+    reject_existing_conversion_artifacts(&paths)?;
 
     let input_hash = sha256_file(&validated.input_path)
         .map_err(|error| format!("failed to hash input: {error}"))?;
     let backend_hash = sha256_file(&backend_path)
         .map_err(|error| format!("failed to hash backend executable: {error}"))?;
+    create_conversion_lock(&paths.lock, &stem)?;
+    create_conversion_logs(&paths)?;
 
-    create_new_file(&lock_path).map_err(|error| {
+    let conversion_args = vec![
+        OsString::from("--windows"),
+        OsString::from("--skip-sce-module"),
+        OsString::from("--no-patches"),
+        validated.input_path.clone().into_os_string(),
+        paths.partial_output.clone().into_os_string(),
+    ];
+
+    Ok(PreparedConversion {
+        input_path: validated.input_path,
+        input_size_bytes: validated.input_size_bytes,
+        backend_path,
+        output_path: paths.output,
+        partial_output_path: paths.partial_output,
+        manifest_path: paths.manifest,
+        stdout_path: paths.stdout,
+        stderr_path: paths.stderr,
+        lock_path: paths.lock,
+        input_hash,
+        backend_hash,
+        conversion_args,
+    })
+}
+
+fn conversion_paths(work_dir: &Path, stem: &str) -> ConversionPaths {
+    ConversionPaths {
+        output: work_dir.join(format!("{stem}.converted.exe")),
+        partial_output: work_dir.join(format!("{stem}.converted.partial.exe")),
+        manifest: work_dir.join(format!("{stem}.conversion-manifest.json")),
+        stdout: work_dir.join(format!("{stem}.conversion.stdout.txt")),
+        stderr: work_dir.join(format!("{stem}.conversion.stderr.txt")),
+        lock: work_dir.join(format!("{stem}.conversion.lock")),
+    }
+}
+
+fn reject_existing_conversion_artifacts(paths: &ConversionPaths) -> Result<(), String> {
+    for path in [
+        &paths.output,
+        &paths.partial_output,
+        &paths.manifest,
+        &paths.stdout,
+        &paths.stderr,
+    ] {
+        reject_existing_conversion_artifact(path)?;
+    }
+    Ok(())
+}
+
+fn create_conversion_lock(lock_path: &Path, stem: &str) -> Result<(), String> {
+    create_new_file(lock_path).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
             format!(
                 "another conversion for '{stem}' is already in progress or left stale lock '{}'; use a clean work directory or remove the stale lock after verifying it is not active",
@@ -224,45 +258,26 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
             )
         }
     })?;
+    Ok(())
+}
 
-    if let Err(error) = create_new_file(&stdout_path) {
-        let _ = fs::remove_file(&lock_path);
+fn create_conversion_logs(paths: &ConversionPaths) -> Result<(), String> {
+    if let Err(error) = create_new_file(&paths.stdout) {
+        let _ = fs::remove_file(&paths.lock);
         return Err(format!(
             "failed to create conversion stdout log '{}': {error}",
-            stdout_path.display()
+            paths.stdout.display()
         ));
     }
-    if let Err(error) = create_new_file(&stderr_path) {
-        let _ = fs::remove_file(&lock_path);
-        let _ = fs::remove_file(&stdout_path);
+    if let Err(error) = create_new_file(&paths.stderr) {
+        let _ = fs::remove_file(&paths.lock);
+        let _ = fs::remove_file(&paths.stdout);
         return Err(format!(
             "failed to create conversion stderr log '{}': {error}",
-            stderr_path.display()
+            paths.stderr.display()
         ));
     }
-
-    let conversion_args = vec![
-        OsString::from("--windows"),
-        OsString::from("--skip-sce-module"),
-        OsString::from("--no-patches"),
-        validated.input_path.clone().into_os_string(),
-        partial_output_path.clone().into_os_string(),
-    ];
-
-    Ok(PreparedConversion {
-        input_path: validated.input_path,
-        input_size_bytes: validated.input_size_bytes,
-        backend_path,
-        output_path,
-        partial_output_path,
-        manifest_path,
-        stdout_path,
-        stderr_path,
-        lock_path,
-        input_hash,
-        backend_hash,
-        conversion_args,
-    })
+    Ok(())
 }
 
 fn reject_existing_conversion_artifact(path: &Path) -> Result<(), String> {
@@ -309,8 +324,10 @@ fn probe_backend_revision(
         &prepared.backend_path,
         &args,
         Duration::from_secs(options.version_timeout_seconds),
-        &prepared.stdout_path,
-        &prepared.stderr_path,
+        BackendLogPaths {
+            stdout: &prepared.stdout_path,
+            stderr: &prepared.stderr_path,
+        },
     ) {
         Ok(ProcessCaptureOutcome::Completed { status }) if status.success() => {
             assess_successful_version_probe(prepared, options, &mut assessment);
@@ -406,8 +423,10 @@ fn run_backend_conversion(
         &prepared.backend_path,
         &prepared.conversion_args,
         Duration::from_secs(options.conversion_timeout_seconds),
-        &prepared.stdout_path,
-        &prepared.stderr_path,
+        BackendLogPaths {
+            stdout: &prepared.stdout_path,
+            stderr: &prepared.stderr_path,
+        },
     ) {
         Ok(ProcessCaptureOutcome::Completed { status }) => {
             assessment.exit_code = status.code();
@@ -454,28 +473,36 @@ fn run_backend_conversion(
     }
 }
 
+struct BackendLogPaths<'a> {
+    stdout: &'a Path,
+    stderr: &'a Path,
+}
+
 fn run_backend_process(
     program: &Path,
     args: &[OsString],
     timeout: Duration,
-    stdout_path: &Path,
-    stderr_path: &Path,
+    logs: BackendLogPaths<'_>,
 ) -> Result<ProcessCaptureOutcome, String> {
-    let stdout_log = fs::File::create(stdout_path).map_err(|error| {
+    let stdout_log = fs::File::create(logs.stdout).map_err(|error| {
         format!(
             "failed to open conversion stdout log '{}' for streaming: {error}",
-            stdout_path.display()
+            logs.stdout.display()
         )
     })?;
-    let stderr_log = fs::File::create(stderr_path).map_err(|error| {
+    let stderr_log = fs::File::create(logs.stderr).map_err(|error| {
         format!(
             "failed to open conversion stderr log '{}' for streaming: {error}",
-            stderr_path.display()
+            logs.stderr.display()
         )
     })?;
-    Ok(run_process_capture(
-        program, args, timeout, stdout_log, stderr_log,
-    ))
+    Ok(run_process_capture(ProcessCaptureConfig {
+        program,
+        args,
+        timeout,
+        stdout_log,
+        stderr_log,
+    }))
 }
 
 fn read_log_prefix(path: &Path) -> io::Result<Vec<u8>> {

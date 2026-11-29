@@ -18,19 +18,21 @@ pub(crate) enum ProcessCaptureOutcome {
     WaitFailed { error: io::Error },
 }
 
-pub(crate) fn run_process_capture(
-    program: &Path,
-    args: &[OsString],
-    timeout: Duration,
-    stdout_log: fs::File,
-    stderr_log: fs::File,
-) -> ProcessCaptureOutcome {
-    let mut command = CommandWrap::with_new(program, |command| {
+pub(crate) struct ProcessCaptureConfig<'a> {
+    pub(crate) program: &'a Path,
+    pub(crate) args: &'a [OsString],
+    pub(crate) timeout: Duration,
+    pub(crate) stdout_log: fs::File,
+    pub(crate) stderr_log: fs::File,
+}
+
+pub(crate) fn run_process_capture(config: ProcessCaptureConfig<'_>) -> ProcessCaptureOutcome {
+    let mut command = CommandWrap::with_new(config.program, |command| {
         command
-            .args(args)
+            .args(config.args)
             .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_log))
-            .stderr(Stdio::from(stderr_log));
+            .stdout(Stdio::from(config.stdout_log))
+            .stderr(Stdio::from(config.stderr_log));
     });
     #[cfg(windows)]
     command.wrap(JobObject).wrap(KillOnDrop);
@@ -50,7 +52,7 @@ pub(crate) fn run_process_capture(
                 return ProcessCaptureOutcome::WaitFailed { error };
             }
         }
-        if started.elapsed() >= timeout {
+        if started.elapsed() >= config.timeout {
             terminate_process_tree(child.as_mut());
             let status = child.wait().ok();
             return ProcessCaptureOutcome::Timeout { status };
