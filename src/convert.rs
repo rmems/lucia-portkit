@@ -654,6 +654,9 @@ fn move_file_no_replace(source: &Path, target: &Path) -> io::Result<()> {
     let target = HSTRING::from(target);
     // SAFETY: both paths are owned UTF-16 strings that remain alive for the call, and
     // omitting MOVEFILE_REPLACE_EXISTING makes the operation fail instead of clobbering.
+    // MoveFileExW is the Windows primitive with atomic no-replace move semantics; the owned
+    // path strings remain alive for the call.
+    // nosemgrep: unsafe-usage
     unsafe { MoveFileExW(&source, &target, MOVE_FILE_FLAGS(0)) }
         .map_err(|error| io::Error::other(error.to_string()))
 }
