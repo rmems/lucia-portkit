@@ -2,15 +2,19 @@
 
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+#[allow(dead_code)]
+mod common;
+
+use common::TestDir;
 
 const EXPECTED_SHA256: &str = "efb7a1d5f0cb558462d4856bcdcae3ff116eee59ab5a8fa787aa59f25cdad0bd";
 
 #[test]
 fn clean_regeneration_twice_has_expected_stable_sha256() {
-    let test_dir = TestDir::new();
+    let test_dir = TestDir::new("fixture", "reproducibility");
     let first = test_dir.path().join("first fixture.elf");
     let second = test_dir.path().join("second fixture.elf");
 
@@ -34,35 +38,6 @@ fn clean_regeneration_twice_has_expected_stable_sha256() {
         checked_in, first_bytes,
         "checked-in fixture drifted from the deterministic generator"
     );
-}
-
-struct TestDir {
-    path: PathBuf,
-}
-
-impl TestDir {
-    fn new() -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock must be after Unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "lucia-portkit-fixture-reproducibility-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("test directory should be created");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 fn generate(output: &Path) {

@@ -42,20 +42,29 @@ fn run() -> i32 {
 
 fn fixture_bytes() -> Vec<u8> {
     let mut image = vec![0_u8; FIXTURE_LEN];
+    put_elf_header(&mut image);
+    put_program_headers(&mut image);
+    image[CODE_OFFSET..CODE_OFFSET + 3].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+    put_dynamic_entries(&mut image);
+    image
+}
 
+fn put_elf_header(image: &mut [u8]) {
     image[..16].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
-    put_u16(&mut image, 0x10, 3);
-    put_u16(&mut image, 0x12, 62);
-    put_u32(&mut image, 0x14, 1);
-    put_u64(&mut image, 0x18, ENTRY_ADDRESS);
-    put_u64(&mut image, 0x20, PROGRAM_HEADER_OFFSET as u64);
-    put_u16(&mut image, 0x34, 64);
-    put_u16(&mut image, 0x36, PROGRAM_HEADER_SIZE as u16);
-    put_u16(&mut image, 0x38, 6);
-    put_u16(&mut image, 0x3a, 64);
+    put_u16(image, 0x10, 3);
+    put_u16(image, 0x12, 62);
+    put_u32(image, 0x14, 1);
+    put_u64(image, 0x18, ENTRY_ADDRESS);
+    put_u64(image, 0x20, PROGRAM_HEADER_OFFSET as u64);
+    put_u16(image, 0x34, 64);
+    put_u16(image, 0x36, PROGRAM_HEADER_SIZE as u16);
+    put_u16(image, 0x38, 6);
+    put_u16(image, 0x3a, 64);
+}
 
+fn put_program_headers(image: &mut [u8]) {
     put_program_header(
-        &mut image,
+        image,
         0,
         ProgramHeader {
             kind: 1,
@@ -69,7 +78,7 @@ fn fixture_bytes() -> Vec<u8> {
         },
     );
     put_program_header(
-        &mut image,
+        image,
         1,
         ProgramHeader {
             kind: 2,
@@ -84,7 +93,7 @@ fn fixture_bytes() -> Vec<u8> {
     );
     for index in 2..6 {
         put_program_header(
-            &mut image,
+            image,
             index,
             ProgramHeader {
                 kind: SCE_PAD_PHDR_TYPE,
@@ -98,9 +107,9 @@ fn fixture_bytes() -> Vec<u8> {
             },
         );
     }
+}
 
-    image[CODE_OFFSET..CODE_OFFSET + 3].copy_from_slice(&[0x31, 0xc0, 0xc3]);
-
+fn put_dynamic_entries(image: &mut [u8]) {
     for (index, (tag, value)) in [
         (5, 0x5600),
         (10, 1),
@@ -114,11 +123,9 @@ fn fixture_bytes() -> Vec<u8> {
     .into_iter()
     .enumerate()
     {
-        put_u64(&mut image, DYNAMIC_OFFSET + index * 16, tag);
-        put_u64(&mut image, DYNAMIC_OFFSET + index * 16 + 8, value);
+        put_u64(image, DYNAMIC_OFFSET + index * 16, tag);
+        put_u64(image, DYNAMIC_OFFSET + index * 16 + 8, value);
     }
-
-    image
 }
 
 struct ProgramHeader {
