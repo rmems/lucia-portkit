@@ -45,6 +45,7 @@ struct ConversionManifest {
     lucia_version: &'static str,
     backend: BackendProvenance,
     input: ArtifactProvenance,
+    modules: Vec<ModuleProvenance>,
     output: ArtifactProvenance,
     command: CommandProvenance,
     timeouts: TimeoutProvenance,
@@ -68,6 +69,13 @@ struct ArtifactProvenance {
     path: String,
     sha256: Option<String>,
     size_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ModuleProvenance {
+    input: ArtifactProvenance,
+    source_directory: String,
+    output: ArtifactProvenance,
 }
 
 #[derive(Serialize)]
@@ -175,6 +183,15 @@ struct PreparedConversion {
     input_hash: String,
     backend_hash: String,
     conversion_args: Vec<OsString>,
+    modules: Vec<PreparedModule>,
+}
+
+struct PreparedModule {
+    input_path: PathBuf,
+    output_path: PathBuf,
+    source_directory: String,
+    input_hash: String,
+    input_size_bytes: u64,
 }
 
 struct ConversionPaths {
@@ -198,17 +215,20 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
         .map_err(|error| format!("failed to hash input: {error}"))?;
     let backend_hash = sha256_file(&backend_path)
         .map_err(|error| format!("failed to hash backend executable: {error}"))?;
+    let modules = discover_module_inputs(&validated.input_path, &validated.work_dir_path)?;
     create_conversion_lock(&paths.lock, &stem)?;
     verify_publication_support(&paths, &stem)?;
     create_conversion_logs(&paths)?;
 
-    let conversion_args = vec![
-        OsString::from("--windows"),
-        OsString::from("--skip-sce-module"),
+    let mut conversion_args = vec![OsString::from("--windows")];
+    if modules.is_empty() {
+        conversion_args.push(OsString::from("--skip-sce-module"));
+    }
+    conversion_args.extend([
         OsString::from("--no-patches"),
         validated.input_path.clone().into_os_string(),
         paths.partial_output.clone().into_os_string(),
-    ];
+    ]);
 
     Ok(PreparedConversion {
         input_path: validated.input_path,
@@ -223,7 +243,78 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
         input_hash,
         backend_hash,
         conversion_args,
+        modules,
     })
+}
+
+fn discover_module_inputs(input: &Path, work_dir: &Path) -> Result<Vec<PreparedModule>, String> {
+    let Some(input_directory) = input.parent() else {
+        return Ok(Vec::new());
+    };
+    let mut modules = Vec::new();
+    for directory_name in ["sce_module", "sce_modules", "prx"] {
+        let directory = input_directory.join(directory_name);
+        let Ok(metadata) = fs::symlink_metadata(&directory) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let mut entries = fs::read_dir(&directory)
+            .map_err(|error| {
+                format!(
+                    "failed to read module directory '{}': {error}",
+                    directory.display()
+                )
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                format!(
+                    "failed to read module directory '{}': {error}",
+                    directory.display()
+                )
+            })?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let file_type = entry.file_type().map_err(|error| {
+                format!(
+                    "failed to inspect module artifact '{}': {error}",
+                    entry.path().display()
+                )
+            })?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let input_path = entry.path();
+            let input_hash = sha256_file(&input_path).map_err(|error| {
+                format!(
+                    "failed to hash module artifact '{}': {error}",
+                    input_path.display()
+                )
+            })?;
+            let input_size_bytes = entry
+                .metadata()
+                .map_err(|error| {
+                    format!(
+                        "failed to inspect module artifact '{}': {error}",
+                        input_path.display()
+                    )
+                })?
+                .len();
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            modules.push(PreparedModule {
+                output_path: work_dir
+                    .join("app0")
+                    .join(directory_name)
+                    .join(format!("{file_name}.guest.prx")),
+                input_path,
+                source_directory: directory_name.to_owned(),
+                input_hash,
+                input_size_bytes,
+            });
+        }
+    }
+    Ok(modules)
 }
 
 fn conversion_paths(work_dir: &Path, stem: &str) -> ConversionPaths {
@@ -787,7 +878,7 @@ fn build_conversion_manifest(
     output_inspection: ArtifactInspection,
 ) -> ConversionManifest {
     ConversionManifest {
-        schema_version: 2,
+        schema_version: 3,
         generated_at_unix_seconds: unix_seconds(),
         lucia_version: env!("CARGO_PKG_VERSION"),
         backend: BackendProvenance {
@@ -803,6 +894,19 @@ fn build_conversion_manifest(
             sha256: Some(prepared.input_hash.clone()),
             size_bytes: Some(prepared.input_size_bytes),
         },
+        modules: prepared
+            .modules
+            .iter()
+            .map(|module| ModuleProvenance {
+                input: ArtifactProvenance {
+                    path: module.input_path.to_string_lossy().into_owned(),
+                    sha256: Some(module.input_hash.clone()),
+                    size_bytes: Some(module.input_size_bytes),
+                },
+                source_directory: module.source_directory.clone(),
+                output: inspect_artifact(&module.output_path).provenance,
+            })
+            .collect(),
         output: output_inspection.provenance,
         command: CommandProvenance {
             program: prepared.backend_path.to_string_lossy().into_owned(),

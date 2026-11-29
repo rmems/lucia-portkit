@@ -185,7 +185,7 @@ fn stub_backend_produces_expected_artifact_and_versioned_manifest() {
     );
 
     let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["schema_version"], 2);
+    assert_eq!(manifest["schema_version"], 3);
     assert_eq!(manifest["backend"]["kind"], "anyps5-relinker");
     assert_eq!(manifest["backend"]["expected_revision"], "62bd7dd");
     assert_eq!(manifest["backend"]["reported_revision"], "62bd7dd");
@@ -537,4 +537,63 @@ fn manifest_write_failure_rolls_back_published_output() {
     assert!(!output_path(&work_dir).exists());
     assert!(!partial_output_path(&work_dir).exists());
     assert!(!lock_path(&work_dir).exists());
+}
+
+#[test]
+fn module_layout_omits_skip_flag_and_records_module_provenance() {
+    let test_dir = TestDir::new("conversion", "multi module");
+    let input_root = test_dir.path().join("input-tree");
+    let module_dir = input_root.join("sce_module");
+    fs::create_dir_all(&module_dir).expect("module directory should exist");
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("multi-module");
+    let input = input_root.join("lucia-module-root.elf");
+    fs::copy(fixture_root.join("lucia-module-root.elf"), &input).expect("root fixture should copy");
+    fs::copy(
+        fixture_root.join("sce_module").join("lucia-module.prx"),
+        module_dir.join("lucia-module.prx"),
+    )
+    .expect("module fixture should copy");
+    let work_dir = work_dir(&test_dir);
+
+    let output = run_convert(&input, &work_dir, &[]);
+
+    assert!(
+        output.status.success(),
+        "expected success; stderr: {}",
+        stderr_text(&output)
+    );
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(work_dir.join("lucia-module-root.conversion-manifest.json"))
+            .expect("manifest should be readable"),
+    )
+    .expect("manifest should be valid JSON");
+    let args = manifest["command"]["args"]
+        .as_array()
+        .expect("command args should be an array");
+    assert!(
+        !args.iter().any(|argument| argument == "--skip-sce-module"),
+        "module conversion must not skip SCE modules: {args:?}"
+    );
+    let modules = manifest["modules"]
+        .as_array()
+        .expect("modules should be an array");
+    assert_eq!(modules.len(), 1);
+    assert_eq!(modules[0]["source_directory"], "sce_module");
+    assert_eq!(
+        modules[0]["input"]["sha256"]
+            .as_str()
+            .expect("module input hash should exist")
+            .len(),
+        64
+    );
+    assert_eq!(modules[0]["input"]["size_bytes"], 2560);
+    assert!(
+        modules[0]["output"]["path"]
+            .as_str()
+            .expect("module output path should be recorded")
+            .ends_with(r"app0\sce_module\lucia-module.prx.guest.prx")
+    );
 }
