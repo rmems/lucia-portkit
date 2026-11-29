@@ -181,7 +181,7 @@ fn read_program_header(
         kind: read_u32(&bytes, ByteOffset(0)),
         offset: read_u64(&bytes, ByteOffset(8)),
         virtual_address: read_u64(&bytes, ByteOffset(16)),
-        file_size: read_u64(&bytes, ByteOffset(40)),
+        file_size: read_u64(&bytes, ByteOffset(32)),
     })
 }
 
@@ -315,8 +315,25 @@ fn read_u64(bytes: &[u8], offset: ByteOffset) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{elf_module_identity, is_elf_file};
+    use super::{elf_layout, elf_module_identity, is_elf_file};
     use std::path::Path;
+
+    #[test]
+    fn program_header_file_size_uses_filesz_not_memsz() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/multi-module/sce_module/lucia-module.prx");
+        let mut bytes = std::fs::read(&fixture).expect("fixture should be readable");
+        let program_header = 64;
+        let memsz = program_header + 40;
+        bytes[memsz..memsz + 8].copy_from_slice(&0x180_u64.to_le_bytes());
+        let path =
+            std::env::temp_dir().join(format!("lucia-elf-filesz-{}.prx", std::process::id()));
+        std::fs::write(&path, bytes).expect("patched fixture should write");
+        let mut file = std::fs::File::open(&path).expect("patched fixture should open");
+        let layout = elf_layout(&mut file).expect("fixture layout should parse");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(layout.load_segments[0].file_size, 0x100);
+    }
 
     #[test]
     fn fixture_module_soname_is_discovered() {
