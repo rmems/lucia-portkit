@@ -127,9 +127,9 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
     let mut failure_kind = None;
     let mut message = None;
     let mut exit_code = None;
-    let mut elapsed_ms = 0_u64;
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
+    let started = Instant::now();
 
     match Command::new(&backend_path).arg("--version").output() {
         Ok(version_output) if version_output.status.success() => {
@@ -172,10 +172,8 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
     }
 
     if failure_kind.is_none() {
-        let started = Instant::now();
         match Command::new(&backend_path).args(&conversion_args).output() {
             Ok(process_output) => {
-                elapsed_ms = elapsed_millis(started.elapsed());
                 let status_success = process_output.status.success();
                 exit_code = process_output.status.code();
                 stdout_bytes = process_output.stdout;
@@ -191,7 +189,6 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
                 }
             }
             Err(error) => {
-                elapsed_ms = elapsed_millis(started.elapsed());
                 failure_kind = Some("backend_spawn_failed".to_owned());
                 message = Some(format!(
                     "failed to launch backend conversion process: {error}"
@@ -199,6 +196,22 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
             }
         }
     }
+
+    if failure_kind.is_none() {
+        let current_input_hash = sha256_file(&validated.input_path)
+            .map_err(|error| format!("failed to rehash input after conversion: {error}"))?;
+        let current_backend_hash = sha256_file(&backend_path)
+            .map_err(|error| format!("failed to rehash backend after conversion: {error}"))?;
+        if current_input_hash != input_hash {
+            failure_kind = Some("input_changed".to_owned());
+            message = Some("input file changed while conversion was running".to_owned());
+        } else if current_backend_hash != backend_hash {
+            failure_kind = Some("backend_changed".to_owned());
+            message = Some("backend executable changed while conversion was running".to_owned());
+        }
+    }
+
+    let elapsed_ms = elapsed_millis(started.elapsed());
 
     write_new_file(&stdout_path, &stdout_bytes)
         .map_err(|error| format!("failed to write conversion stdout log: {error}"))?;
@@ -420,7 +433,10 @@ fn revision_matches(expected: &str, reported: &str) -> bool {
     } else {
         (reported, expected)
     };
-    short.len() >= 7 && long.starts_with(short)
+    short.len() >= 7
+        && long
+            .get(..short.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(short))
 }
 
 fn is_hex_revision(value: &str) -> bool {
@@ -470,6 +486,10 @@ mod tests {
         assert!(revision_matches(
             "62bd7dd",
             "62bd7dd61e2b8a7a59262c4c145edff549bae5b9"
+        ));
+        assert!(revision_matches(
+            "62BD7DD61E2B8A7A59262C4C145EDFF549BAE5B9",
+            "62bd7dd"
         ));
         assert!(!revision_matches("v0.1.5", "62bd7dd"));
         assert!(!revision_matches("62b", "62bd7dd"));
