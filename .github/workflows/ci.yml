@@ -64,7 +64,7 @@ jobs:
           New-Item -ItemType Directory -Path $work | Out-Null
           & $lucia validate --input tests/fixtures/lucia-minimal.elf --work-dir $work
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $lucia convert --input tests/fixtures/lucia-minimal.elf --work-dir $work --backend $env:BACKEND --backend-revision 62bd7dd61e2b8a7a59262c4c145edff549bae5b9
+          & $lucia convert --input tests/fixtures/lucia-minimal.elf --work-dir $work --backend $env:BACKEND --backend-revision 62bd7dd61e2b8a7a59262c4c145edff549bae5b9 --version-timeout-seconds 30 --conversion-timeout-seconds 300
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $artifact = Join-Path $work 'lucia-minimal.converted.exe'
           & $lucia launch --artifact $artifact --work-dir $work --timeout-seconds 30 --expect-stdout "Transferring control to ELF entry point`n"

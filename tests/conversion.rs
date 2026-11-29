@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn fixture_source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -34,6 +34,14 @@ fn stdout_path(work_dir: &Path) -> PathBuf {
     work_dir.join("fixture input.conversion.stdout.txt")
 }
 
+fn lock_path(work_dir: &Path) -> PathBuf {
+    work_dir.join("fixture input.conversion.lock")
+}
+
+fn partial_output_path(work_dir: &Path) -> PathBuf {
+    work_dir.join("fixture input.converted.partial.exe")
+}
+
 fn run_convert(input: &Path, work_dir: &Path, envs: &[(&str, &str)]) -> Output {
     run_convert_with_revision(input, work_dir, "62bd7dd", envs)
 }
@@ -44,6 +52,38 @@ fn run_convert_with_revision(
     revision: &str,
     envs: &[(&str, &str)],
 ) -> Output {
+    conversion_command(input, work_dir, revision, envs, &[])
+        .output()
+        .expect("CLI process should run")
+}
+
+fn run_convert_with_args(
+    input: &Path,
+    work_dir: &Path,
+    envs: &[(&str, &str)],
+    extra_args: &[&str],
+) -> Output {
+    conversion_command(input, work_dir, "62bd7dd", envs, extra_args)
+        .output()
+        .expect("CLI process should run")
+}
+
+fn spawn_convert(input: &Path, work_dir: &Path, envs: &[(&str, &str)]) -> std::process::Child {
+    let mut command = conversion_command(input, work_dir, "62bd7dd", envs, &[]);
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("CLI process should spawn")
+}
+
+fn conversion_command(
+    input: &Path,
+    work_dir: &Path,
+    revision: &str,
+    envs: &[(&str, &str)],
+    extra_args: &[&str],
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lucia-portkit"));
     command.args([
         OsString::from("convert"),
@@ -59,10 +99,11 @@ fn run_convert_with_revision(
         OsString::from(revision),
         OsString::from("--stub-backend"),
     ]);
+    command.args(extra_args.iter().map(OsString::from));
     for (name, value) in envs {
         command.env(name, value);
     }
-    command.output().expect("CLI process should run")
+    command
 }
 
 fn manifest_json(work_dir: &Path) -> Value {
@@ -91,13 +132,19 @@ fn stub_backend_produces_expected_artifact_and_versioned_manifest() {
     );
 
     let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["schema_version"], 1);
+    assert_eq!(manifest["schema_version"], 2);
     assert_eq!(manifest["backend"]["kind"], "anyps5-relinker");
     assert_eq!(manifest["backend"]["expected_revision"], "62bd7dd");
     assert_eq!(manifest["backend"]["reported_revision"], "62bd7dd");
     assert_eq!(manifest["backend"]["stub"], true);
     assert_eq!(manifest["result"]["status"], "success");
     assert_eq!(manifest["result"]["exit_code"], 0);
+    assert_eq!(manifest["result"]["timed_out"], false);
+    assert_eq!(manifest["timeouts"]["version_seconds"], 30);
+    assert_eq!(manifest["timeouts"]["conversion_seconds"], 3600);
+    assert_eq!(manifest["logs"]["capture"], "streamed");
+    assert_eq!(manifest["logs"]["diagnostic_prefix_bytes"], 8192);
+    assert_eq!(manifest["publication"]["mode"], "atomic_rename_fail_closed");
     assert_eq!(manifest["command"]["uses_shell"], false);
     assert_eq!(manifest["command"]["args"][0], "--windows");
     assert_eq!(manifest["command"]["args"][1], "--skip-sce-module");
@@ -217,7 +264,8 @@ fn input_rehash_failure_is_recorded_with_logs_and_manifest() {
         "unexpected stderr: {}",
         stderr_text(&output)
     );
-    assert!(output_path(&work_dir).exists());
+    assert!(!output_path(&work_dir).exists());
+    assert!(!partial_output_path(&work_dir).exists());
     assert_eq!(
         fs::read_to_string(stdout_path(&work_dir)).expect("conversion stdout should be logged"),
         "Conversion complete\n"
@@ -285,4 +333,140 @@ fn existing_output_is_rejected_before_launching_the_backend() {
     );
     assert!(!stdout_path(&work_dir).exists());
     assert!(!manifest_path(&work_dir).exists());
+}
+
+#[test]
+fn conversion_timeout_is_classified_and_preserves_evidence() {
+    let test_dir = TestDir::new("conversion", "conversion timeout");
+    let input = copy_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+
+    let output = run_convert_with_args(
+        &input,
+        &work_dir,
+        &[("LUCIA_STUB_SLEEP_MS", "3000")],
+        &["--conversion-timeout-seconds", "1"],
+    );
+
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(&output).contains("exceeded the 1 second timeout"),
+        "unexpected stderr: {}",
+        stderr_text(&output)
+    );
+    assert!(stdout_path(&work_dir).exists());
+    assert!(!output_path(&work_dir).exists());
+    assert!(!partial_output_path(&work_dir).exists());
+    assert!(!lock_path(&work_dir).exists());
+
+    let manifest = manifest_json(&work_dir);
+    assert_eq!(manifest["result"]["status"], "failure");
+    assert_eq!(
+        manifest["result"]["failure_kind"],
+        "backend_conversion_timeout"
+    );
+    assert_eq!(manifest["result"]["timed_out"], true);
+    assert_eq!(manifest["timeouts"]["conversion_seconds"], 1);
+    assert!(manifest["output"]["sha256"].is_null());
+}
+
+#[test]
+fn version_timeout_is_classified_before_conversion() {
+    let test_dir = TestDir::new("conversion", "version timeout");
+    let input = copy_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+
+    let output = run_convert_with_args(
+        &input,
+        &work_dir,
+        &[("LUCIA_STUB_VERSION_SLEEP_MS", "3000")],
+        &["--version-timeout-seconds", "1"],
+    );
+
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(&output).contains("backend --version exceeded the 1 second timeout"),
+        "unexpected stderr: {}",
+        stderr_text(&output)
+    );
+    assert!(stdout_path(&work_dir).exists());
+    assert!(!output_path(&work_dir).exists());
+    assert!(!lock_path(&work_dir).exists());
+
+    let manifest = manifest_json(&work_dir);
+    assert_eq!(
+        manifest["result"]["failure_kind"],
+        "backend_version_timeout"
+    );
+    assert_eq!(manifest["result"]["timed_out"], true);
+    assert_eq!(manifest["timeouts"]["version_seconds"], 1);
+}
+
+#[test]
+fn verbose_backend_output_streams_to_log_without_truncating_the_artifact() {
+    let test_dir = TestDir::new("conversion", "verbose output");
+    let input = copy_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+
+    let output = run_convert(
+        &input,
+        &work_dir,
+        &[("LUCIA_STUB_VERBOSE_BYTES", "1000000")],
+    );
+
+    assert!(
+        output.status.success(),
+        "expected success; stderr: {}",
+        stderr_text(&output)
+    );
+    let stdout_size = fs::metadata(stdout_path(&work_dir))
+        .expect("stdout log should exist")
+        .len();
+    assert!(stdout_size >= 1_000_000, "stdout size: {stdout_size}");
+    assert!(output_path(&work_dir).exists());
+
+    let manifest = manifest_json(&work_dir);
+    assert_eq!(manifest["result"]["status"], "success");
+    assert_eq!(manifest["logs"]["capture"], "streamed");
+    assert_eq!(manifest["logs"]["diagnostic_prefix_bytes"], 8192);
+}
+
+#[test]
+fn concurrent_same_stem_conversions_cannot_interleave_artifacts() {
+    let test_dir = TestDir::new("conversion", "concurrent same stem");
+    let input = copy_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let envs = [("LUCIA_STUB_SLEEP_MS", "2000")];
+
+    let first = spawn_convert(&input, &work_dir, &envs);
+    let second = spawn_convert(&input, &work_dir, &envs);
+    let first_output = first.wait_with_output().expect("first CLI should finish");
+    let second_output = second.wait_with_output().expect("second CLI should finish");
+
+    let successes =
+        usize::from(first_output.status.success()) + usize::from(second_output.status.success());
+    assert_eq!(
+        successes,
+        1,
+        "first: {}\nsecond: {}",
+        stderr_text(&first_output),
+        stderr_text(&second_output)
+    );
+    assert_eq!(
+        fs::read(output_path(&work_dir)).expect("winning conversion artifact should exist"),
+        b"lucia stub converted artifact\n"
+    );
+    assert!(!partial_output_path(&work_dir).exists());
+    assert!(!lock_path(&work_dir).exists());
+    assert!(manifest_path(&work_dir).exists());
+
+    let losing_stderr = if first_output.status.success() {
+        stderr_text(&second_output)
+    } else {
+        stderr_text(&first_output)
+    };
+    assert!(
+        losing_stderr.contains("already in progress") || losing_stderr.contains("already exists"),
+        "unexpected losing stderr: {losing_stderr}"
+    );
 }
