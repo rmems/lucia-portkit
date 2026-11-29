@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lucia_portkit::convert::{ConvertOptions, convert};
+use lucia_portkit::launch::{DEFAULT_LAUNCH_TIMEOUT_SECONDS, LaunchOptions, launch};
 use lucia_portkit::validate::validate_paths;
 use std::env;
 use std::ffi::OsString;
@@ -10,6 +11,7 @@ use std::process;
 const USAGE: &str = "Usage:
   lucia-portkit validate --input <INPUT> --work-dir <DIR>
   lucia-portkit convert --input <INPUT> --work-dir <DIR> --backend <RELINKER> --backend-revision <REV> [--stub-backend]
+  lucia-portkit launch --artifact <EXE> --work-dir <DIR> [--timeout-seconds <N>] [--expect-stdout <TEXT>]
   lucia-portkit --help
 
 Validate a PS5 ELF input before any backend process is launched.
@@ -64,6 +66,29 @@ where
                 1
             }
         },
+        Ok(ParseOutcome::Launch(options)) => match launch(&options) {
+            Ok(outcome) if outcome.success => {
+                println!("launch: ok");
+                println!("artifact: {}", outcome.artifact_path.display());
+                println!("manifest: {}", outcome.manifest_path.display());
+                0
+            }
+            Ok(outcome) => {
+                eprintln!(
+                    "launch error: {}",
+                    outcome
+                        .message
+                        .as_deref()
+                        .unwrap_or("launch failed without a diagnostic")
+                );
+                eprintln!("manifest: {}", outcome.manifest_path.display());
+                1
+            }
+            Err(error) => {
+                eprintln!("launch error: {error}");
+                1
+            }
+        },
         Err(error) => {
             eprintln!("error: {error}\n\n{USAGE}");
             2
@@ -76,6 +101,7 @@ enum ParseOutcome {
     Help,
     Validate { input: PathBuf, work_dir: PathBuf },
     Convert(ConvertOptions),
+    Launch(LaunchOptions),
 }
 
 fn parse_args<I>(args: I) -> Result<ParseOutcome, String>
@@ -94,8 +120,9 @@ where
     match command.to_string_lossy().as_ref() {
         "validate" => parse_validate_args(&mut args),
         "convert" => parse_convert_args(&mut args),
+        "launch" => parse_launch_args(&mut args),
         _ => Err(format!(
-            "unsupported command '{}'; expected 'validate' or 'convert'",
+            "unsupported command '{}'; expected 'validate', 'convert', or 'launch'",
             command.to_string_lossy()
         )),
     }
@@ -188,6 +215,66 @@ fn parse_convert_args(args: &mut impl Iterator<Item = OsString>) -> Result<Parse
     }))
 }
 
+fn parse_launch_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseOutcome, String> {
+    let mut artifact = None;
+    let mut work_dir = None;
+    let mut timeout_seconds = DEFAULT_LAUNCH_TIMEOUT_SECONDS;
+    let mut expected_stdout = None;
+
+    while let Some(argument) = args.next() {
+        if argument == "--artifact" {
+            artifact = Some(PathBuf::from(take_value(args, "--artifact")?));
+        } else if let Some(value) = inline_value(&argument, "--artifact") {
+            artifact = Some(PathBuf::from(value));
+        } else if argument == "--work-dir" {
+            work_dir = Some(PathBuf::from(take_value(args, "--work-dir")?));
+        } else if let Some(value) = inline_value(&argument, "--work-dir") {
+            work_dir = Some(PathBuf::from(value));
+        } else if argument == "--timeout-seconds" {
+            timeout_seconds = parse_timeout(&take_value(args, "--timeout-seconds")?)?;
+        } else if let Some(value) = inline_value(&argument, "--timeout-seconds") {
+            timeout_seconds = parse_timeout(&value)?;
+        } else if argument == "--expect-stdout" {
+            expected_stdout = Some(
+                take_value(args, "--expect-stdout")?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        } else if let Some(value) = inline_value(&argument, "--expect-stdout") {
+            expected_stdout = Some(value.to_string_lossy().into_owned());
+        } else if argument == "--help" || argument == "-h" {
+            return Ok(ParseOutcome::Help);
+        } else {
+            return Err(format!(
+                "unexpected argument '{}'",
+                argument.to_string_lossy()
+            ));
+        }
+    }
+
+    let artifact = artifact.ok_or_else(|| "missing required --artifact <EXE>".to_owned())?;
+    let work_dir = work_dir.ok_or_else(|| "missing required --work-dir <DIR>".to_owned())?;
+
+    Ok(ParseOutcome::Launch(LaunchOptions {
+        artifact,
+        work_dir,
+        timeout_seconds,
+        expected_stdout,
+    }))
+}
+
+fn parse_timeout(value: &OsString) -> Result<u64, String> {
+    let timeout = value
+        .to_str()
+        .ok_or_else(|| "--timeout-seconds must be a positive integer".to_owned())?
+        .parse::<u64>()
+        .map_err(|_| "--timeout-seconds must be a positive integer".to_owned())?;
+    if timeout == 0 {
+        return Err("--timeout-seconds must be greater than zero".to_owned());
+    }
+    Ok(timeout)
+}
+
 fn take_value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString, String> {
     args.next()
         .ok_or_else(|| format!("missing value for {flag}"))
@@ -263,8 +350,58 @@ mod tests {
     }
 
     #[test]
+    fn parses_launch_command() {
+        let parsed = parse_args([
+            OsString::from("launch"),
+            OsString::from("--artifact=fixture input.converted.exe"),
+            OsString::from("--work-dir"),
+            OsString::from("work dir"),
+            OsString::from("--timeout-seconds=7"),
+            OsString::from("--expect-stdout"),
+            OsString::from("expected output\n"),
+        ])
+        .expect("launch command should parse");
+
+        match parsed {
+            ParseOutcome::Launch(options) => {
+                assert_eq!(
+                    options.artifact,
+                    PathBuf::from("fixture input.converted.exe")
+                );
+                assert_eq!(options.work_dir, PathBuf::from("work dir"));
+                assert_eq!(options.timeout_seconds, 7);
+                assert_eq!(
+                    options.expected_stdout.as_deref(),
+                    Some("expected output\n")
+                );
+            }
+            _ => panic!("expected launch command"),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_launch_timeout() {
+        for value in ["0", "not-a-number"] {
+            let error = parse_args([
+                OsString::from("launch"),
+                OsString::from("--artifact"),
+                OsString::from("fixture.exe"),
+                OsString::from("--work-dir"),
+                OsString::from("work"),
+                OsString::from("--timeout-seconds"),
+                OsString::from(value),
+            ])
+            .expect_err("invalid timeout must fail");
+            assert!(error.contains("--timeout-seconds"));
+        }
+    }
+
+    #[test]
     fn rejects_missing_required_arguments() {
         let error = parse_args([OsString::from("validate")]).expect_err("missing input must fail");
         assert!(error.contains("missing required --input"));
+
+        let error = parse_args([OsString::from("launch")]).expect_err("missing artifact must fail");
+        assert!(error.contains("missing required --artifact"));
     }
 }
