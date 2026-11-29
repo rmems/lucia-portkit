@@ -56,6 +56,22 @@ fn run() -> i32 {
             );
             return 2;
         }
+        if env::var_os("LUCIA_STUB_CREATE_MANIFEST_COLLISION").is_some() {
+            let manifest = output.with_file_name(
+                output
+                    .file_name()
+                    .expect("stub output should have a file name")
+                    .to_string_lossy()
+                    .replace(".converted.partial.exe", ".conversion-manifest.json"),
+            );
+            if let Err(error) = fs::write(&manifest, b"collision\n") {
+                eprintln!(
+                    "stub backend failed to create manifest collision '{}': {error}",
+                    manifest.display()
+                );
+                return 2;
+            }
+        }
     }
 
     write_verbose_output();

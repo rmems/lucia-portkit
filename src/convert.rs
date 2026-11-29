@@ -146,6 +146,9 @@ fn convert_prepared(
             failure_kind: assessment.failure_kind.clone(),
             message: assessment.message.clone(),
         });
+    if result.is_err() && success {
+        let _ = fs::remove_file(&prepared.output_path);
+    }
     cleanup_conversion_artifacts(&prepared);
     result
 }

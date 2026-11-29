@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(unix)]
+use process_wrap::std::KillOnDrop as UnixKillOnDrop;
+#[cfg(unix)]
+use process_wrap::std::ProcessGroup;
 use process_wrap::std::{ChildWrapper, CommandWrap};
 #[cfg(windows)]
 use process_wrap::std::{JobObject, KillOnDrop};
@@ -36,6 +40,8 @@ pub(crate) fn run_process_capture(config: ProcessCaptureConfig<'_>) -> ProcessCa
     });
     #[cfg(windows)]
     command.wrap(JobObject).wrap(KillOnDrop);
+    #[cfg(unix)]
+    command.wrap(ProcessGroup::leader()).wrap(UnixKillOnDrop);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return ProcessCaptureOutcome::SpawnFailed { error },

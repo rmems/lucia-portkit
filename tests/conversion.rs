@@ -409,7 +409,7 @@ fn assert_timeout_scenario(scenario: TimeoutScenario<'_>) {
 }
 
 #[test]
-fn conversion_timeout_is_classified_and_preserves_evidence() {
+fn backend_timeouts_are_classified_and_preserve_evidence() {
     assert_timeout_scenario(TimeoutScenario {
         test_name: "conversion timeout",
         envs: &[("LUCIA_STUB_SLEEP_MS", "3000")],
@@ -418,10 +418,6 @@ fn conversion_timeout_is_classified_and_preserves_evidence() {
         failure_kind: "backend_conversion_timeout",
         timeout_pointer: "/timeouts/conversion_seconds",
     });
-}
-
-#[test]
-fn version_timeout_is_classified_before_conversion() {
     assert_timeout_scenario(TimeoutScenario {
         test_name: "version timeout",
         envs: &[("LUCIA_STUB_VERSION_SLEEP_MS", "3000")],
@@ -499,4 +495,22 @@ fn concurrent_same_stem_conversions_cannot_interleave_artifacts() {
         losing_stderr.contains("already in progress") || losing_stderr.contains("already exists"),
         "unexpected losing stderr: {losing_stderr}"
     );
+}
+
+#[test]
+fn manifest_write_failure_rolls_back_published_output() {
+    let test_dir = TestDir::new("conversion", "manifest collision");
+    let input = copy_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+
+    let output = run_convert(
+        &input,
+        &work_dir,
+        &[("LUCIA_STUB_CREATE_MANIFEST_COLLISION", "1")],
+    );
+
+    assert_failed_process(&output, "failed to write conversion manifest");
+    assert!(!output_path(&work_dir).exists());
+    assert!(!partial_output_path(&work_dir).exists());
+    assert!(!lock_path(&work_dir).exists());
 }
