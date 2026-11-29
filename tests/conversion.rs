@@ -163,26 +163,42 @@ fn incompatible_backend_revision_is_rejected_before_conversion() {
     );
 }
 
-#[test]
-fn nonzero_backend_exit_is_never_reported_as_success() {
-    let test_dir = TestDir::new("conversion", "backend failure");
+fn assert_backend_failure(
+    test_name: &str,
+    envs: &[(&str, &str)],
+    expected_stderr: &str,
+    failure_kind: &str,
+    exit_code: i64,
+) {
+    let test_dir = TestDir::new("conversion", test_name);
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
 
-    let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_FAIL_CONVERSION", "1")]);
+    let output = run_convert(&input, &work_dir, envs);
 
     assert!(!output.status.success());
     assert!(
-        stderr_text(&output).contains("backend exited with code 2"),
+        stderr_text(&output).contains(expected_stderr),
         "unexpected stderr: {}",
         stderr_text(&output)
     );
 
     let manifest = manifest_json(&work_dir);
     assert_eq!(manifest["result"]["status"], "failure");
-    assert_eq!(manifest["result"]["failure_kind"], "backend_exit_nonzero");
-    assert_eq!(manifest["result"]["exit_code"], 2);
+    assert_eq!(manifest["result"]["failure_kind"], failure_kind);
+    assert_eq!(manifest["result"]["exit_code"], exit_code);
     assert!(manifest["output"]["sha256"].is_null());
+}
+
+#[test]
+fn nonzero_backend_exit_is_never_reported_as_success() {
+    assert_backend_failure(
+        "backend failure",
+        &[("LUCIA_STUB_FAIL_CONVERSION", "1")],
+        "backend exited with code 2",
+        "backend_exit_nonzero",
+        2,
+    );
 }
 
 #[test]
@@ -213,23 +229,13 @@ fn input_rehash_failure_is_recorded_with_logs_and_manifest() {
 
 #[test]
 fn zero_exit_without_output_is_never_reported_as_success() {
-    let test_dir = TestDir::new("conversion", "missing output");
-    let input = copy_fixture(&test_dir);
-    let work_dir = work_dir(&test_dir);
-
-    let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_OMIT_OUTPUT", "1")]);
-
-    assert!(!output.status.success());
-    assert!(
-        stderr_text(&output).contains("did not produce the expected output"),
-        "unexpected stderr: {}",
-        stderr_text(&output)
+    assert_backend_failure(
+        "missing output",
+        &[("LUCIA_STUB_OMIT_OUTPUT", "1")],
+        "did not produce the expected output",
+        "output_missing",
+        0,
     );
-
-    let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["result"]["status"], "failure");
-    assert_eq!(manifest["result"]["failure_kind"], "output_missing");
-    assert_eq!(manifest["result"]["exit_code"], 0);
 }
 
 #[cfg(windows)]
