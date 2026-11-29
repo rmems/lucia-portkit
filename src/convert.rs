@@ -5,7 +5,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -80,6 +80,7 @@ struct ResultProvenance {
 }
 
 pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
+    validate_backend_revision(&options.backend_revision)?;
     let validated = validate_paths(&options.input, &options.work_dir)
         .map_err(|error| format!("validation error: {error}"))?;
     let backend_path = prepare_backend_path(&options.backend)?;
@@ -117,6 +118,7 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
     let conversion_args = vec![
         OsString::from("--windows"),
         OsString::from("--skip-sce-module"),
+        OsString::from("--no-patches"),
         validated.input_path.clone().into_os_string(),
         output_path.clone().into_os_string(),
     ];
@@ -198,18 +200,24 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
         }
     }
 
-    fs::write(&stdout_path, &stdout_bytes)
+    write_new_file(&stdout_path, &stdout_bytes)
         .map_err(|error| format!("failed to write conversion stdout log: {error}"))?;
-    fs::write(&stderr_path, &stderr_bytes)
+    write_new_file(&stderr_path, &stderr_bytes)
         .map_err(|error| format!("failed to write conversion stderr log: {error}"))?;
 
-    let output_info = artifact_info(&output_path);
+    let output_inspection = inspect_artifact(&output_path);
     if failure_kind.is_none() {
-        match output_info.size_bytes {
+        match output_inspection.provenance.size_bytes {
             Some(0) => {
                 failure_kind = Some("output_empty".to_owned());
                 message =
                     Some("backend exited successfully but produced an empty output".to_owned());
+            }
+            Some(_) if output_inspection.provenance.sha256.is_none() => {
+                failure_kind = Some("output_hash_failed".to_owned());
+                message = Some(output_inspection.hash_error.clone().unwrap_or_else(|| {
+                    "backend exited successfully but its output could not be hashed".to_owned()
+                }));
             }
             Some(_) => {}
             None => {
@@ -247,7 +255,7 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
             sha256: Some(input_hash),
             size_bytes: Some(validated.input_size_bytes),
         },
-        output: output_info,
+        output: output_inspection.provenance,
         command: CommandProvenance {
             program: backend_path.to_string_lossy().into_owned(),
             args: conversion_args
@@ -265,7 +273,7 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
 
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|error| format!("failed to serialize conversion manifest: {error}"))?;
-    fs::write(&manifest_path, format!("{manifest_json}\n"))
+    write_new_file(&manifest_path, format!("{manifest_json}\n").as_bytes())
         .map_err(|error| format!("failed to write conversion manifest: {error}"))?;
 
     Ok(ConversionOutcome {
@@ -302,6 +310,14 @@ fn prepare_backend_path(backend: &Path) -> Result<PathBuf, String> {
     })
 }
 
+fn write_new_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(contents)
+}
+
 fn artifact_entry_exists(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(_) => true,
@@ -319,18 +335,47 @@ fn artifact_stem(input: &Path) -> String {
         .to_owned()
 }
 
-fn artifact_info(path: &Path) -> ArtifactProvenance {
-    let metadata = fs::metadata(path)
+struct ArtifactInspection {
+    provenance: ArtifactProvenance,
+    hash_error: Option<String>,
+}
+
+fn inspect_artifact(path: &Path) -> ArtifactInspection {
+    let metadata = fs::symlink_metadata(path)
         .ok()
-        .filter(|metadata| metadata.is_file());
-    let sha256 = metadata
-        .as_ref()
-        .filter(|metadata| metadata.len() > 0)
-        .and_then(|_| sha256_file(path).ok());
-    ArtifactProvenance {
-        path: path.to_string_lossy().into_owned(),
-        sha256,
-        size_bytes: metadata.map(|metadata| metadata.len()),
+        .filter(|metadata| metadata.file_type().is_file());
+    let mut hash_error = None;
+    let sha256 = if metadata.as_ref().is_some_and(|metadata| metadata.len() > 0) {
+        match sha256_file(path) {
+            Ok(hash) => Some(hash),
+            Err(error) => {
+                hash_error = Some(format!(
+                    "backend exited successfully but its output could not be hashed: {error}"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    ArtifactInspection {
+        provenance: ArtifactProvenance {
+            path: path.to_string_lossy().into_owned(),
+            sha256,
+            size_bytes: metadata.map(|metadata| metadata.len()),
+        },
+        hash_error,
+    }
+}
+
+fn validate_backend_revision(revision: &str) -> Result<(), String> {
+    if (7..=40).contains(&revision.len()) && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(
+            "--backend-revision must be an immutable hexadecimal commit revision (7-40 characters)"
+                .to_owned(),
+        )
     }
 }
 

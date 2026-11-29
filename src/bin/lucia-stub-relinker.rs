@@ -17,7 +17,7 @@ fn run() -> i32 {
             eprintln!("stub backend version failure");
             return 3;
         }
-        let version = env::var("LUCIA_STUB_VERSION").unwrap_or_else(|_| "v0.1.5".to_owned());
+        let version = env::var("LUCIA_STUB_VERSION").unwrap_or_else(|_| "62bd7dd".to_owned());
         println!("relinker {version}");
         return 0;
     }

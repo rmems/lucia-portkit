@@ -68,6 +68,15 @@ fn stdout_path(work_dir: &Path) -> PathBuf {
 }
 
 fn run_convert(input: &Path, work_dir: &Path, envs: &[(&str, &str)]) -> Output {
+    run_convert_with_revision(input, work_dir, "62bd7dd", envs)
+}
+
+fn run_convert_with_revision(
+    input: &Path,
+    work_dir: &Path,
+    revision: &str,
+    envs: &[(&str, &str)],
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lucia-portkit"));
     command.args([
         OsString::from("convert"),
@@ -80,7 +89,7 @@ fn run_convert(input: &Path, work_dir: &Path, envs: &[(&str, &str)]) -> Output {
             .as_os_str()
             .to_owned(),
         OsString::from("--backend-revision"),
-        OsString::from("v0.1.5"),
+        OsString::from(revision),
         OsString::from("--stub-backend"),
     ]);
     for (name, value) in envs {
@@ -121,14 +130,15 @@ fn stub_backend_produces_expected_artifact_and_versioned_manifest() {
     let manifest = manifest_json(&work_dir);
     assert_eq!(manifest["schema_version"], 1);
     assert_eq!(manifest["backend"]["kind"], "anyps5-relinker");
-    assert_eq!(manifest["backend"]["expected_revision"], "v0.1.5");
-    assert_eq!(manifest["backend"]["reported_revision"], "v0.1.5");
+    assert_eq!(manifest["backend"]["expected_revision"], "62bd7dd");
+    assert_eq!(manifest["backend"]["reported_revision"], "62bd7dd");
     assert_eq!(manifest["backend"]["stub"], true);
     assert_eq!(manifest["result"]["status"], "success");
     assert_eq!(manifest["result"]["exit_code"], 0);
     assert_eq!(manifest["command"]["uses_shell"], false);
     assert_eq!(manifest["command"]["args"][0], "--windows");
     assert_eq!(manifest["command"]["args"][1], "--skip-sce-module");
+    assert_eq!(manifest["command"]["args"][2], "--no-patches");
     for pointer in [
         "/backend/executable_sha256",
         "/input/sha256",
@@ -140,6 +150,24 @@ fn stub_backend_produces_expected_artifact_and_versioned_manifest() {
             .unwrap_or_else(|| panic!("missing hash at {pointer}"));
         assert_eq!(hash.len(), 64, "hash at {pointer} should be SHA-256 hex");
     }
+}
+
+#[test]
+fn floating_backend_revision_is_rejected_before_backend_launch() {
+    let test_dir = TestDir::new("floating revision");
+    let input = copy_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+
+    let output = run_convert_with_revision(&input, &work_dir, "main", &[]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(&output).contains("immutable hexadecimal commit revision"),
+        "unexpected stderr: {}",
+        stderr_text(&output)
+    );
+    assert!(!manifest_path(&work_dir).exists());
+    assert!(!output_path(&work_dir).exists());
 }
 
 #[test]
