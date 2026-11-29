@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-validation:
+    name: Rust validation (stub-backend tests only)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust MSRV
+        run: rustup toolchain install 1.88.0 --profile minimal
+      - name: Install Rust components
+        run: rustup component add --toolchain 1.88.0 rustfmt clippy
+      - name: Rust format
+        run: cargo +1.88.0 fmt --check
+      - name: Rust lint
+        run: cargo +1.88.0 clippy --all-targets --locked -- -D warnings
+      - name: Unit and integration tests (stub backend)
+        run: cargo +1.88.0 test --locked
+
+  windows-end-to-end:
+    name: Windows end-to-end fixture (pinned AnyPS5, non-proprietary)
+    needs: rust-validation
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust MSRV
+        run: rustup toolchain install 1.88.0 --profile minimal
+      - name: Provision pinned AnyPS5 backend
+        shell: pwsh
+        run: |
+          $backend = Join-Path $env:RUNNER_TEMP 'relinker-v0.1.5.exe'
+          Invoke-WebRequest -Uri 'https://github.com/boykopovar/AnyPS5/releases/download/v0.1.5/relinker-v0.1.5.exe' -OutFile $backend
+          $actual = (Get-FileHash $backend -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne '541fa50fb7255be93111b72ebe5c320f3ccb936905f8f522914f233177ca17e7') {
+            throw "pinned AnyPS5 backend SHA-256 mismatch: $actual"
+          }
+          "BACKEND=$backend" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Validate, convert, and launch fixture
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:GITHUB_WORKSPACE 'ci-work'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          cargo +1.88.0 run --locked --bin lucia-portkit -- validate --input tests/fixtures/lucia-minimal.elf --work-dir $work
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.88.0 run --locked --bin lucia-portkit -- convert --input tests/fixtures/lucia-minimal.elf --work-dir $work --backend $env:BACKEND --backend-revision 62bd7dd61e2b8a7a59262c4c145edff549bae5b9
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $artifact = Join-Path $work 'lucia-minimal.converted.exe'
+          cargo +1.88.0 run --locked --bin lucia-portkit -- launch --artifact $artifact --work-dir $work --timeout-seconds 30 --expect-stdout "Transferring control to ELF entry point`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify expected fixture output
+        shell: pwsh
+        run: |
+          $expected = "Transferring control to ELF entry point`n"
+          $actual = Get-Content -Raw -Path 'ci-work/lucia-minimal.converted.launch.stdout.txt'
+          if ($actual -ne $expected) { throw 'fixture stdout did not match expected smoke output' }
+      - name: Publish manifests and non-proprietary logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-fixture-evidence
+          path: |
+            ci-work/*.json
+            ci-work/*.txt
+          if-no-files-found: error
