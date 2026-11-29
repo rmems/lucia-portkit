@@ -15,14 +15,8 @@ const EXPECTED_SHA256: &str = "efb7a1d5f0cb558462d4856bcdcae3ff116eee59ab5a8fa78
 #[test]
 fn clean_regeneration_twice_has_expected_stable_sha256() {
     let test_dir = TestDir::new("fixture", "reproducibility");
-    let first = test_dir.path().join("first fixture.elf");
-    let second = test_dir.path().join("second fixture.elf");
-
-    generate(&first);
-    generate(&second);
-
-    let first_bytes = fs::read(&first).expect("first generated fixture should be readable");
-    let second_bytes = fs::read(&second).expect("second generated fixture should be readable");
+    let first_bytes = generate(&test_dir, "first");
+    let second_bytes = generate(&test_dir, "second");
     assert_eq!(first_bytes, second_bytes);
     assert_eq!(sha256(&first_bytes), EXPECTED_SHA256);
     assert_eq!(sha256(&second_bytes), EXPECTED_SHA256);
@@ -40,9 +34,12 @@ fn clean_regeneration_twice_has_expected_stable_sha256() {
     );
 }
 
-fn generate(output: &Path) {
+fn generate(test_dir: &TestDir, name: &str) -> Vec<u8> {
+    let root = test_dir.path().join(name);
+    fs::create_dir_all(root.join("tests").join("fixtures"))
+        .expect("fixture directory should exist");
     let output_status = Command::new(env!("CARGO_BIN_EXE_lucia-fixture-generator"))
-        .arg(output)
+        .current_dir(&root)
         .output()
         .expect("fixture generator should run");
     assert!(
@@ -50,6 +47,12 @@ fn generate(output: &Path) {
         "fixture generator failed: {}",
         String::from_utf8_lossy(&output_status.stderr)
     );
+    fs::read(
+        root.join("tests")
+            .join("fixtures")
+            .join("lucia-minimal.elf"),
+    )
+    .expect("generated fixture should be readable")
 }
 
 fn sha256(bytes: &[u8]) -> String {

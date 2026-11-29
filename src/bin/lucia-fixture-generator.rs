@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process;
 
 const FIXTURE_LEN: usize = 20_480;
@@ -18,16 +17,9 @@ fn main() {
 }
 
 fn run() -> i32 {
-    let mut args = env::args().skip(1);
-    let Some(output) = args.next().map(PathBuf::from) else {
-        eprintln!("usage: lucia-fixture-generator <OUTPUT>");
-        return 2;
-    };
-    if args.next().is_some() {
-        eprintln!("usage: lucia-fixture-generator <OUTPUT>");
-        return 2;
-    }
-
+    let output = Path::new("tests")
+        .join("fixtures")
+        .join("lucia-minimal.elf");
     match fs::write(&output, fixture_bytes()) {
         Ok(()) => {
             println!("wrote {}", output.display());

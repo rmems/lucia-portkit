@@ -14,7 +14,7 @@ From a clean checkout, regenerate it with Rust 1.88.0 or newer and the matching 
 cargo run --locked --bin lucia-fixture-generator -- .\tests\fixtures\lucia-minimal.elf
 ```
 
-The generator overwrites only the explicitly selected output path. It has no timestamp, host-path, random, or network input, so repeated runs must produce exactly 20,480 bytes with SHA-256:
+Run from the repository root, the generator overwrites only the canonical checked-in fixture path. It has no timestamp, host-path, random, or network input, so repeated runs must produce exactly 20,480 bytes with SHA-256:
 
 ```text
 efb7a1d5f0cb558462d4856bcdcae3ff116eee59ab5a8fa787aa59f25cdad0bd
