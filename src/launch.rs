@@ -290,17 +290,38 @@ fn run_capture(
             Ok(Some(status)) => return CaptureOutcome::Completed { status },
             Ok(None) => {}
             Err(error) => {
-                let _ = child.kill();
+                terminate_process_tree(&mut child);
                 let _ = child.wait();
                 return CaptureOutcome::LaunchFailed { error };
             }
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
+            terminate_process_tree(&mut child);
             let status = child.wait().ok();
             return CaptureOutcome::Timeout { status };
         }
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn terminate_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let terminated_tree = Command::new("taskkill")
+            .args(["/PID", pid.as_str(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !terminated_tree {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child.kill();
     }
 }
 

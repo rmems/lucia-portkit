@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
+use std::time::Duration;
 
 const EXPECTED_STDOUT: &str = "Transferring control to ELF entry point\n";
 
@@ -187,6 +189,38 @@ fn timeout_is_distinguished_and_recorded() {
     assert!(manifest_path(&work_dir).exists());
     assert!(stdout_path(&work_dir).exists());
     assert!(stderr_path(&work_dir).exists());
+}
+
+#[test]
+fn timeout_terminates_the_artifact_process_tree() {
+    let test_dir = TestDir::new("launch", "tree timeout");
+    let artifact = copy_artifact(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let marker = test_dir.path().join("descendant-survived.txt");
+    let marker_value = marker.to_string_lossy().into_owned();
+
+    let output = run_launch(
+        &artifact,
+        &work_dir,
+        &["--timeout-seconds", "1"],
+        &[
+            ("LUCIA_LAUNCH_FIXTURE_HANG", "1"),
+            ("LUCIA_LAUNCH_FIXTURE_SPAWN_HANGING_CHILD", "1"),
+            (
+                "LUCIA_LAUNCH_FIXTURE_CHILD_DELAYED_WRITE",
+                marker_value.as_str(),
+            ),
+        ],
+    );
+
+    assert!(!output.status.success());
+    let manifest = manifest_json(&work_dir);
+    assert_eq!(manifest["result"]["failure_kind"], "timeout");
+    thread::sleep(Duration::from_millis(2_500));
+    assert!(
+        !marker.exists(),
+        "descendant survived timeout and wrote its marker"
+    );
 }
 
 #[test]
