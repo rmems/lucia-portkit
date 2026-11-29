@@ -1,48 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod common;
+
+use common::{TestDir, stderr_text, work_dir};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const EXPECTED_STDOUT: &str = "Transferring control to ELF entry point\n";
-
-struct TestDir {
-    path: PathBuf,
-}
-
-impl TestDir {
-    fn new(name: &str) -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock must be after Unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "lucia-portkit-launch-{name}-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("test directory should be created");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn work_dir(test_dir: &TestDir) -> PathBuf {
-    let work_dir = test_dir.path().join("work dir with spaces");
-    fs::create_dir_all(&work_dir).expect("work directory should be created");
-    work_dir
-}
 
 fn copy_artifact(test_dir: &TestDir) -> PathBuf {
     let artifact = test_dir.path().join("fixture input.converted.exe");
@@ -87,10 +54,6 @@ fn run_launch(
     command.output().expect("CLI process should run")
 }
 
-fn stderr_text(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
 fn manifest_json(work_dir: &Path) -> Value {
     serde_json::from_str(
         &fs::read_to_string(manifest_path(work_dir)).expect("manifest should be readable"),
@@ -100,7 +63,7 @@ fn manifest_json(work_dir: &Path) -> Value {
 
 #[test]
 fn windows_smoke_launch_captures_fixture_output_and_success() {
-    let test_dir = TestDir::new("smoke");
+    let test_dir = TestDir::new("launch", "smoke");
     let artifact = copy_artifact(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -143,7 +106,7 @@ fn windows_smoke_launch_captures_fixture_output_and_success() {
 
 #[test]
 fn nonzero_exit_is_completed_failure_with_actionable_diagnostics() {
-    let test_dir = TestDir::new("nonzero exit");
+    let test_dir = TestDir::new("launch", "nonzero exit");
     let artifact = copy_artifact(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -175,7 +138,7 @@ fn nonzero_exit_is_completed_failure_with_actionable_diagnostics() {
 
 #[test]
 fn invalid_executable_is_launch_failure_with_diagnostics() {
-    let test_dir = TestDir::new("spawn failure");
+    let test_dir = TestDir::new("launch", "spawn failure");
     let artifact = test_dir.path().join("fixture input.converted.exe");
     fs::write(&artifact, b"not a Windows executable").expect("invalid artifact should be written");
     let work_dir = work_dir(&test_dir);
@@ -197,7 +160,7 @@ fn invalid_executable_is_launch_failure_with_diagnostics() {
 
 #[test]
 fn timeout_is_distinguished_and_recorded() {
-    let test_dir = TestDir::new("timeout");
+    let test_dir = TestDir::new("launch", "timeout");
     let artifact = copy_artifact(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -228,7 +191,7 @@ fn timeout_is_distinguished_and_recorded() {
 
 #[test]
 fn stdout_mismatch_is_actionable_failure() {
-    let test_dir = TestDir::new("stdout mismatch");
+    let test_dir = TestDir::new("launch", "stdout mismatch");
     let artifact = copy_artifact(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -252,7 +215,7 @@ fn stdout_mismatch_is_actionable_failure() {
 
 #[test]
 fn missing_artifact_exits_nonzero_before_launch() {
-    let test_dir = TestDir::new("missing artifact");
+    let test_dir = TestDir::new("launch", "missing artifact");
     let artifact = test_dir.path().join("missing.exe");
     let work_dir = work_dir(&test_dir);
 
@@ -269,7 +232,7 @@ fn missing_artifact_exits_nonzero_before_launch() {
 
 #[test]
 fn existing_launch_log_is_rejected_without_overwrite() {
-    let test_dir = TestDir::new("log collision");
+    let test_dir = TestDir::new("launch", "log collision");
     let artifact = copy_artifact(&test_dir);
     let work_dir = work_dir(&test_dir);
     fs::write(stdout_path(&work_dir), b"keep me").expect("existing log should be written");

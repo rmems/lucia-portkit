@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::evidence::{
+    artifact_entry_exists, artifact_stem, elapsed_millis, sha256_file, summarize_output,
+    unix_seconds, write_new_file,
+};
 use crate::validate::validate_paths;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 #[derive(Debug)]
 pub struct ConvertOptions {
@@ -86,23 +88,29 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
     let backend_path = prepare_backend_path(&options.backend)?;
     let output_path = validated.work_dir_path.join(format!(
         "{}.converted.exe",
-        artifact_stem(&validated.input_path)
+        artifact_stem(&validated.input_path, "input")
     ));
     let manifest_path = validated.work_dir_path.join(format!(
         "{}.conversion-manifest.json",
-        artifact_stem(&validated.input_path)
+        artifact_stem(&validated.input_path, "input")
     ));
     let stdout_path = validated.work_dir_path.join(format!(
         "{}.conversion.stdout.txt",
-        artifact_stem(&validated.input_path)
+        artifact_stem(&validated.input_path, "input")
     ));
     let stderr_path = validated.work_dir_path.join(format!(
         "{}.conversion.stderr.txt",
-        artifact_stem(&validated.input_path)
+        artifact_stem(&validated.input_path, "input")
     ));
 
     for path in [&output_path, &manifest_path, &stdout_path, &stderr_path] {
-        if artifact_entry_exists(path) {
+        let exists = artifact_entry_exists(path).map_err(|error| {
+            format!(
+                "failed to inspect conversion artifact '{}': {error}",
+                path.display()
+            )
+        })?;
+        if exists {
             return Err(format!(
                 "conversion artifact '{}' already exists; use a clean work directory",
                 path.display()
@@ -168,7 +176,7 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
                     .status
                     .code()
                     .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-                summarize_output(&version_output.stderr)
+                summarize_output(&version_output.stderr, "no stderr output")
             ));
         }
         Err(error) => {
@@ -190,7 +198,7 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
                     message = Some(format!(
                         "backend exited with code {}: {}",
                         exit_code.map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-                        summarize_output(&stderr_bytes)
+                        summarize_output(&stderr_bytes, "no stderr output")
                     ));
                 }
             }
@@ -351,31 +359,6 @@ fn prepare_backend_path(backend: &Path) -> Result<PathBuf, String> {
     })
 }
 
-fn write_new_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    file.write_all(contents)
-}
-
-fn artifact_entry_exists(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
-    }
-}
-
-fn artifact_stem(input: &Path) -> String {
-    input
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or("input")
-        .to_owned()
-}
-
 struct ArtifactInspection {
     provenance: ArtifactProvenance,
     hash_error: Option<String>,
@@ -420,20 +403,6 @@ fn validate_backend_revision(revision: &str) -> Result<(), String> {
     }
 }
 
-fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
 fn parse_version_output(stdout: &[u8]) -> Option<String> {
     let stdout = String::from_utf8_lossy(stdout);
     let mut parts = stdout.split_whitespace();
@@ -469,26 +438,6 @@ fn revision_matches(expected: &str, reported: &str) -> bool {
 
 fn is_hex_revision(value: &str) -> bool {
     !value.is_empty() && value.chars().all(|character| character.is_ascii_hexdigit())
-}
-
-fn summarize_output(output: &[u8]) -> String {
-    let text = String::from_utf8_lossy(output);
-    let first_line = text.lines().next().unwrap_or("no stderr output").trim();
-    if first_line.is_empty() {
-        "no stderr output".to_owned()
-    } else {
-        first_line.chars().take(240).collect()
-    }
-}
-
-fn elapsed_millis(elapsed: std::time::Duration) -> u64 {
-    elapsed.as_millis().min(u128::from(u64::MAX)) as u64
-}
-
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
 }
 
 #[cfg(test)]

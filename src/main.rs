@@ -350,8 +350,58 @@ mod tests {
     }
 
     #[test]
+    fn parses_launch_command() {
+        let parsed = parse_args([
+            OsString::from("launch"),
+            OsString::from("--artifact=fixture input.converted.exe"),
+            OsString::from("--work-dir"),
+            OsString::from("work dir"),
+            OsString::from("--timeout-seconds=7"),
+            OsString::from("--expect-stdout"),
+            OsString::from("expected output\n"),
+        ])
+        .expect("launch command should parse");
+
+        match parsed {
+            ParseOutcome::Launch(options) => {
+                assert_eq!(
+                    options.artifact,
+                    PathBuf::from("fixture input.converted.exe")
+                );
+                assert_eq!(options.work_dir, PathBuf::from("work dir"));
+                assert_eq!(options.timeout_seconds, 7);
+                assert_eq!(
+                    options.expected_stdout.as_deref(),
+                    Some("expected output\n")
+                );
+            }
+            _ => panic!("expected launch command"),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_launch_timeout() {
+        for value in ["0", "not-a-number"] {
+            let error = parse_args([
+                OsString::from("launch"),
+                OsString::from("--artifact"),
+                OsString::from("fixture.exe"),
+                OsString::from("--work-dir"),
+                OsString::from("work"),
+                OsString::from("--timeout-seconds"),
+                OsString::from(value),
+            ])
+            .expect_err("invalid timeout must fail");
+            assert!(error.contains("--timeout-seconds"));
+        }
+    }
+
+    #[test]
     fn rejects_missing_required_arguments() {
         let error = parse_args([OsString::from("validate")]).expect_err("missing input must fail");
         assert!(error.contains("missing required --input"));
+
+        let error = parse_args([OsString::from("launch")]).expect_err("missing artifact must fail");
+        assert!(error.contains("missing required --artifact"));
     }
 }

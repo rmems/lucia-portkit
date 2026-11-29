@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::evidence::{
+    artifact_entry_exists, artifact_stem, create_new_file, elapsed_millis, sha256_file,
+    summarize_output, unix_seconds, write_new_file,
+};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_LAUNCH_TIMEOUT_SECONDS: u64 = 30;
 
@@ -78,23 +81,28 @@ struct ResultProvenance {
     message: Option<String>,
 }
 
-struct CapturedProcess {
-    status: Option<ExitStatus>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    timed_out: bool,
+enum CaptureOutcome {
+    Completed { status: ExitStatus },
+    Timeout { status: Option<ExitStatus> },
+    LaunchFailed { error: io::Error },
 }
 
 pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
     let artifact_path = prepare_artifact_path(&options.artifact)?;
     let work_dir_path = prepare_work_dir(&options.work_dir)?;
-    let stem = artifact_stem(&artifact_path);
+    let stem = artifact_stem(&artifact_path, "artifact");
     let manifest_path = work_dir_path.join(format!("{stem}.launch-manifest.json"));
     let stdout_path = work_dir_path.join(format!("{stem}.launch.stdout.txt"));
     let stderr_path = work_dir_path.join(format!("{stem}.launch.stderr.txt"));
 
     for path in [&manifest_path, &stdout_path, &stderr_path] {
-        if artifact_entry_exists(path) {
+        let exists = artifact_entry_exists(path).map_err(|error| {
+            format!(
+                "failed to inspect launch artifact '{}': {error}",
+                path.display()
+            )
+        })?;
+        if exists {
             return Err(format!(
                 "launch artifact '{}' already exists; use a clean work directory",
                 path.display()
@@ -108,56 +116,88 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
         .map_err(|error| format!("failed to inspect launch artifact: {error}"))?
         .len();
 
-    let mut failure_kind = None;
-    let mut message = None;
-    let mut exit_code = None;
-    let mut outcome = "launch_failure";
-    let mut timed_out = false;
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
+    let stdout_log = create_new_file(&stdout_path)
+        .map_err(|error| format!("failed to create launch stdout log: {error}"))?;
+    let stderr_log = create_new_file(&stderr_path)
+        .map_err(|error| format!("failed to create launch stderr log: {error}"))?;
 
     let started = Instant::now();
-    let capture = run_capture(&artifact_path, Duration::from_secs(options.timeout_seconds));
+    let capture = run_capture(
+        &artifact_path,
+        Duration::from_secs(options.timeout_seconds),
+        stdout_log,
+        stderr_log,
+    );
     let elapsed_ms = elapsed_millis(started.elapsed());
 
-    match capture {
-        Ok(capture) => {
-            timed_out = capture.timed_out;
-            exit_code = capture.status.as_ref().and_then(|status| status.code());
-            stdout_bytes = capture.stdout;
-            stderr_bytes = capture.stderr;
+    let mut failure_kind = None;
+    let mut message = None;
+    let outcome;
+    let mut timed_out = false;
+    let mut exit_code = None;
 
-            if timed_out {
-                outcome = "timeout";
-                failure_kind = Some("timeout".to_owned());
-                message = Some(format!(
-                    "artifact exceeded the {} second launch timeout and was terminated",
-                    options.timeout_seconds
-                ));
-            } else {
-                outcome = "completed";
-                if exit_code != Some(0) {
-                    failure_kind = Some("exit_nonzero".to_owned());
-                    message = Some(format!(
-                        "artifact exited with code {}: {}",
-                        exit_code.map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-                        summarize_output(&stderr_bytes)
-                    ));
-                } else if let Some(expected_stdout) = &options.expected_stdout
-                    && stdout_bytes != expected_stdout.as_bytes()
-                {
-                    failure_kind = Some("stdout_mismatch".to_owned());
-                    message = Some(format!(
-                        "artifact stdout did not match expected output; first line was '{}'",
-                        summarize_output(&stdout_bytes)
-                    ));
-                }
-            }
+    match capture {
+        CaptureOutcome::Completed { status } => {
+            outcome = "completed";
+            exit_code = status.code();
         }
-        Err(error) => {
+        CaptureOutcome::Timeout { status } => {
+            outcome = "timeout";
+            timed_out = true;
+            exit_code = status.as_ref().and_then(|status| status.code());
+            failure_kind = Some("timeout".to_owned());
+            message = Some(format!(
+                "artifact exceeded the {} second launch timeout and was terminated",
+                options.timeout_seconds
+            ));
+        }
+        CaptureOutcome::LaunchFailed { error } => {
+            outcome = "launch_failure";
             failure_kind = Some("spawn_failed".to_owned());
             message = Some(format!(
                 "failed to launch artifact without elevation or a shell: {error}"
+            ));
+        }
+    }
+
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let mut log_read_failure = None;
+    match fs::read(&stdout_path) {
+        Ok(contents) => stdout_bytes = contents,
+        Err(error) => {
+            log_read_failure = Some(format!("failed to read launch stdout log: {error}"));
+        }
+    }
+    match fs::read(&stderr_path) {
+        Ok(contents) => stderr_bytes = contents,
+        Err(error) => {
+            if log_read_failure.is_none() {
+                log_read_failure = Some(format!("failed to read launch stderr log: {error}"));
+            }
+        }
+    }
+
+    if let Some(log_read_error) = log_read_failure {
+        if failure_kind.is_none() {
+            failure_kind = Some("log_read_failed".to_owned());
+            message = Some(log_read_error);
+        }
+    } else if failure_kind.is_none() {
+        if exit_code != Some(0) {
+            failure_kind = Some("exit_nonzero".to_owned());
+            message = Some(format!(
+                "artifact exited with code {}: {}",
+                exit_code.map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
+                summarize_output(&stderr_bytes, "no stderr output")
+            ));
+        } else if let Some(expected_stdout) = &options.expected_stdout
+            && stdout_bytes != expected_stdout.as_bytes()
+        {
+            failure_kind = Some("stdout_mismatch".to_owned());
+            message = Some(format!(
+                "artifact stdout did not match expected output; first line was '{}'",
+                summarize_output(&stdout_bytes, "no stdout output")
             ));
         }
     }
@@ -177,11 +217,6 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
             }
         }
     }
-
-    write_new_file(&stdout_path, &stdout_bytes)
-        .map_err(|error| format!("failed to write launch stdout log: {error}"))?;
-    write_new_file(&stderr_path, &stderr_bytes)
-        .map_err(|error| format!("failed to write launch stderr log: {error}"))?;
 
     let success = failure_kind.is_none();
     let manifest = LaunchManifest {
@@ -233,58 +268,40 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
     })
 }
 
-fn run_capture(program: &Path, timeout: Duration) -> io::Result<CapturedProcess> {
-    let mut child = Command::new(program)
+fn run_capture(
+    program: &Path,
+    timeout: Duration,
+    stdout_log: fs::File,
+    stderr_log: fs::File,
+) -> CaptureOutcome {
+    let mut child = match Command::new(program)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("child stdout pipe missing"))?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("child stderr pipe missing"))?;
-    let stdout_reader = thread::spawn(move || {
-        let mut output = Vec::new();
-        stdout_pipe.read_to_end(&mut output).map(|_| output)
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut output = Vec::new();
-        stderr_pipe.read_to_end(&mut output).map(|_| output)
-    });
+        .stdout(Stdio::from(stdout_log))
+        .stderr(Stdio::from(stderr_log))
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return CaptureOutcome::LaunchFailed { error },
+    };
 
     let started = Instant::now();
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(CapturedProcess {
-                status: Some(status),
-                stdout: join_reader(stdout_reader)?,
-                stderr: join_reader(stderr_reader)?,
-                timed_out: false,
-            });
+        match child.try_wait() {
+            Ok(Some(status)) => return CaptureOutcome::Completed { status },
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return CaptureOutcome::LaunchFailed { error };
+            }
         }
         if started.elapsed() >= timeout {
             let _ = child.kill();
             let status = child.wait().ok();
-            return Ok(CapturedProcess {
-                status,
-                stdout: join_reader(stdout_reader)?,
-                stderr: join_reader(stderr_reader)?,
-                timed_out: true,
-            });
+            return CaptureOutcome::Timeout { status };
         }
         thread::sleep(Duration::from_millis(10));
     }
-}
-
-fn join_reader(reader: thread::JoinHandle<io::Result<Vec<u8>>>) -> io::Result<Vec<u8>> {
-    reader
-        .join()
-        .map_err(|_| io::Error::other("process output reader thread panicked"))?
 }
 
 fn prepare_artifact_path(artifact: &Path) -> Result<PathBuf, String> {
@@ -338,63 +355,4 @@ fn prepare_work_dir(work_dir: &Path) -> Result<PathBuf, String> {
             work_dir.display()
         )
     })
-}
-
-fn artifact_entry_exists(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => true,
-    }
-}
-
-fn artifact_stem(artifact: &Path) -> String {
-    artifact
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or("artifact")
-        .to_owned()
-}
-
-fn write_new_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    file.write_all(contents)
-}
-
-fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn summarize_output(output: &[u8]) -> String {
-    let text = String::from_utf8_lossy(output);
-    let first_line = text.lines().next().unwrap_or("no stderr output").trim();
-    if first_line.is_empty() {
-        "no output".to_owned()
-    } else {
-        first_line.chars().take(240).collect()
-    }
-}
-
-fn elapsed_millis(elapsed: Duration) -> u64 {
-    elapsed.as_millis().min(u128::from(u64::MAX)) as u64
-}
-
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
 }

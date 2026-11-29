@@ -1,40 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod common;
+
+use common::{TestDir, stderr_text, work_dir};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-struct TestDir {
-    path: PathBuf,
-}
-
-impl TestDir {
-    fn new(name: &str) -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock must be after Unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "lucia-portkit-conversion-{name}-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("test directory should be created");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn fixture_source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -47,12 +20,6 @@ fn copy_fixture(test_dir: &TestDir) -> PathBuf {
     let input = test_dir.path().join("fixture input.elf");
     fs::copy(fixture_source(), &input).expect("fixture should copy");
     input
-}
-
-fn work_dir(test_dir: &TestDir) -> PathBuf {
-    let work_dir = test_dir.path().join("work dir with spaces");
-    fs::create_dir_all(&work_dir).expect("work directory should be created");
-    work_dir
 }
 
 fn output_path(work_dir: &Path) -> PathBuf {
@@ -98,10 +65,6 @@ fn run_convert_with_revision(
     command.output().expect("CLI process should run")
 }
 
-fn stderr_text(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
 fn manifest_json(work_dir: &Path) -> Value {
     serde_json::from_str(
         &fs::read_to_string(manifest_path(work_dir)).expect("manifest should be readable"),
@@ -111,7 +74,7 @@ fn manifest_json(work_dir: &Path) -> Value {
 
 #[test]
 fn stub_backend_produces_expected_artifact_and_versioned_manifest() {
-    let test_dir = TestDir::new("success");
+    let test_dir = TestDir::new("conversion", "success");
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -154,7 +117,7 @@ fn stub_backend_produces_expected_artifact_and_versioned_manifest() {
 
 #[test]
 fn floating_backend_revision_is_rejected_before_backend_launch() {
-    let test_dir = TestDir::new("floating revision");
+    let test_dir = TestDir::new("conversion", "floating revision");
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -172,7 +135,7 @@ fn floating_backend_revision_is_rejected_before_backend_launch() {
 
 #[test]
 fn incompatible_backend_revision_is_rejected_before_conversion() {
-    let test_dir = TestDir::new("revision mismatch");
+    let test_dir = TestDir::new("conversion", "revision mismatch");
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -202,7 +165,7 @@ fn incompatible_backend_revision_is_rejected_before_conversion() {
 
 #[test]
 fn nonzero_backend_exit_is_never_reported_as_success() {
-    let test_dir = TestDir::new("backend failure");
+    let test_dir = TestDir::new("conversion", "backend failure");
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -224,7 +187,7 @@ fn nonzero_backend_exit_is_never_reported_as_success() {
 
 #[test]
 fn input_rehash_failure_is_recorded_with_logs_and_manifest() {
-    let test_dir = TestDir::new("input rehash failure");
+    let test_dir = TestDir::new("conversion", "input rehash failure");
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -250,7 +213,7 @@ fn input_rehash_failure_is_recorded_with_logs_and_manifest() {
 
 #[test]
 fn zero_exit_without_output_is_never_reported_as_success() {
-    let test_dir = TestDir::new("missing output");
+    let test_dir = TestDir::new("conversion", "missing output");
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
 
@@ -272,7 +235,7 @@ fn zero_exit_without_output_is_never_reported_as_success() {
 #[cfg(windows)]
 #[test]
 fn dangling_symlink_at_artifact_path_is_rejected_before_launching_the_backend() {
-    let test_dir = TestDir::new("dangling symlink");
+    let test_dir = TestDir::new("conversion", "dangling symlink");
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
     let missing_target = test_dir.path().join("missing symlink target");
@@ -295,7 +258,7 @@ fn dangling_symlink_at_artifact_path_is_rejected_before_launching_the_backend() 
 
 #[test]
 fn existing_output_is_rejected_before_launching_the_backend() {
-    let test_dir = TestDir::new("output collision");
+    let test_dir = TestDir::new("conversion", "output collision");
     let input = copy_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
     fs::write(output_path(&work_dir), b"keep me").expect("existing output should be written");
