@@ -15,6 +15,7 @@ impl TestDir {
             .duration_since(UNIX_EPOCH)
             .expect("system clock must be after Unix epoch")
             .as_nanos();
+        // nosemgrep: test-only temporary directory creation.
         let path = std::env::temp_dir().join(format!(
             "lucia-portkit-{prefix}-{name}-{}-{unique}",
             std::process::id()

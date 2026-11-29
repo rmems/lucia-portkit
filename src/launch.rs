@@ -98,20 +98,7 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
     let stdout_path = work_dir_path.join(format!("{stem}.launch.stdout.txt"));
     let stderr_path = work_dir_path.join(format!("{stem}.launch.stderr.txt"));
 
-    for path in [&manifest_path, &stdout_path, &stderr_path] {
-        let exists = artifact_entry_exists(path).map_err(|error| {
-            format!(
-                "failed to inspect launch artifact '{}': {error}",
-                path.display()
-            )
-        })?;
-        if exists {
-            return Err(format!(
-                "launch artifact '{}' already exists; use a clean work directory",
-                path.display()
-            ));
-        }
-    }
+    reject_existing_outputs([&manifest_path, &stdout_path, &stderr_path])?;
 
     let artifact_hash = sha256_file(&artifact_path)
         .map_err(|error| format!("failed to hash launch artifact: {error}"))?;
@@ -133,94 +120,62 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
     );
     let elapsed_ms = elapsed_millis(started.elapsed());
 
-    let mut failure_kind = None;
-    let mut message = None;
-    let outcome;
-    let mut timed_out = false;
-    let mut exit_code = None;
+    let mut assessment = assess_capture(capture, options.timeout_seconds);
+    apply_log_assessment(&mut assessment, &stdout_path, &stderr_path, options);
+    apply_integrity_assessment(&mut assessment, &artifact_path, &artifact_hash);
 
-    match capture {
-        CaptureOutcome::Completed { status } => {
-            outcome = "completed";
-            exit_code = status.code();
-        }
-        CaptureOutcome::Timeout { status } => {
-            outcome = "timeout";
-            timed_out = true;
-            exit_code = status.as_ref().and_then(ExitStatus::code);
-            failure_kind = Some("timeout".to_owned());
-            message = Some(format!(
-                "artifact exceeded the {} second launch timeout and was terminated",
-                options.timeout_seconds
-            ));
-        }
-        CaptureOutcome::LaunchFailed { error } => {
-            outcome = "launch_failure";
-            failure_kind = Some("spawn_failed".to_owned());
-            message = Some(format!(
-                "failed to launch artifact without elevation or a shell: {error}"
-            ));
-        }
-    }
+    let success = assessment.failure_kind.is_none();
+    write_launch_manifest(
+        ManifestInput {
+            manifest_path: &manifest_path,
+            artifact_path: &artifact_path,
+            artifact_hash: &artifact_hash,
+            artifact_size,
+            stdout_path: &stdout_path,
+            stderr_path: &stderr_path,
+        },
+        options,
+        &assessment,
+        success,
+        elapsed_ms,
+    )?;
 
-    let log_diagnostics = collect_log_diagnostics(
-        &stdout_path,
-        &stderr_path,
-        options.expected_stdout.as_deref(),
-    );
+    Ok(LaunchOutcome {
+        success,
+        artifact_path,
+        manifest_path,
+        failure_kind: assessment.failure_kind,
+        message: assessment.message,
+    })
+}
 
-    if let Some(log_read_error) = log_diagnostics.read_error {
-        if failure_kind.is_none() {
-            failure_kind = Some("log_read_failed".to_owned());
-            message = Some(log_read_error);
-        }
-    } else if failure_kind.is_none() {
-        if exit_code != Some(0) {
-            failure_kind = Some("exit_nonzero".to_owned());
-            message = Some(format!(
-                "artifact exited with code {}: {}",
-                exit_code.map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-                summarize_output(&log_diagnostics.stderr_prefix, "no stderr output")
-            ));
-        } else if options.expected_stdout.is_some()
-            && log_diagnostics.stdout_matches_expected != Some(true)
-        {
-            failure_kind = Some("stdout_mismatch".to_owned());
-            message = Some(format!(
-                "artifact stdout did not match expected output; first line was '{}'",
-                summarize_output(&log_diagnostics.stdout_prefix, "no stdout output")
-            ));
-        }
-    }
+struct ManifestInput<'a> {
+    manifest_path: &'a Path,
+    artifact_path: &'a Path,
+    artifact_hash: &'a str,
+    artifact_size: u64,
+    stdout_path: &'a Path,
+    stderr_path: &'a Path,
+}
 
-    if failure_kind.is_none() {
-        match sha256_file(&artifact_path) {
-            Ok(current_hash) if current_hash != artifact_hash => {
-                failure_kind = Some("artifact_changed".to_owned());
-                message = Some("launch artifact changed while it was running".to_owned());
-            }
-            Ok(_) => {}
-            Err(error) => {
-                failure_kind = Some("artifact_rehash_failed".to_owned());
-                message = Some(format!(
-                    "failed to rehash launch artifact after exit: {error}"
-                ));
-            }
-        }
-    }
-
-    let success = failure_kind.is_none();
+fn write_launch_manifest(
+    input: ManifestInput<'_>,
+    options: &LaunchOptions,
+    assessment: &LaunchAssessment,
+    success: bool,
+    elapsed_ms: u64,
+) -> Result<(), String> {
     let manifest = LaunchManifest {
         schema_version: 1,
         generated_at_unix_seconds: unix_seconds(),
         lucia_version: env!("CARGO_PKG_VERSION"),
         artifact: ArtifactProvenance {
-            path: artifact_path.to_string_lossy().into_owned(),
-            sha256: Some(artifact_hash),
-            size_bytes: Some(artifact_size),
+            path: input.artifact_path.to_string_lossy().into_owned(),
+            sha256: Some(input.artifact_hash.to_owned()),
+            size_bytes: Some(input.artifact_size),
         },
         command: CommandProvenance {
-            program: artifact_path.to_string_lossy().into_owned(),
+            program: input.artifact_path.to_string_lossy().into_owned(),
             args: Vec::new(),
             uses_shell: false,
             elevation_requested: false,
@@ -230,33 +185,143 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
             expected_exit_code: 0,
         },
         logs: LogProvenance {
-            stdout_path: stdout_path.to_string_lossy().into_owned(),
-            stderr_path: stderr_path.to_string_lossy().into_owned(),
+            stdout_path: input.stdout_path.to_string_lossy().into_owned(),
+            stderr_path: input.stderr_path.to_string_lossy().into_owned(),
         },
         result: ResultProvenance {
             status: if success { "success" } else { "failure" },
-            outcome,
-            failure_kind: failure_kind.clone(),
-            exit_code,
-            timed_out,
+            outcome: assessment.outcome,
+            failure_kind: assessment.failure_kind.clone(),
+            exit_code: assessment.exit_code,
+            timed_out: assessment.timed_out,
             timeout_seconds: options.timeout_seconds,
             elapsed_ms,
-            message: message.clone(),
+            message: assessment.message.clone(),
         },
     };
-
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|error| format!("failed to serialize launch manifest: {error}"))?;
-    write_new_file(&manifest_path, format!("{manifest_json}\n").as_bytes())
-        .map_err(|error| format!("failed to write launch manifest: {error}"))?;
+    write_new_file(
+        input.manifest_path,
+        format!(
+            "{manifest_json}
+"
+        )
+        .as_bytes(),
+    )
+    .map_err(|error| format!("failed to write launch manifest: {error}"))
+}
 
-    Ok(LaunchOutcome {
-        success,
-        artifact_path,
-        manifest_path,
-        failure_kind,
-        message,
-    })
+fn reject_existing_outputs(paths: [&PathBuf; 3]) -> Result<(), String> {
+    for path in paths {
+        let exists = artifact_entry_exists(path).map_err(|error| {
+            format!(
+                "failed to inspect launch artifact '{}': {error}",
+                path.display()
+            )
+        })?;
+        if exists {
+            return Err(format!(
+                "launch artifact '{}' already exists; use a clean work directory",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct LaunchAssessment {
+    outcome: &'static str,
+    failure_kind: Option<String>,
+    message: Option<String>,
+    exit_code: Option<i32>,
+    timed_out: bool,
+}
+
+fn assess_capture(capture: CaptureOutcome, timeout_seconds: u64) -> LaunchAssessment {
+    match capture {
+        CaptureOutcome::Completed { status } => LaunchAssessment {
+            outcome: "completed",
+            failure_kind: None,
+            message: None,
+            exit_code: status.code(),
+            timed_out: false,
+        },
+        CaptureOutcome::Timeout { status } => LaunchAssessment {
+            outcome: "timeout",
+            failure_kind: Some("timeout".to_owned()),
+            message: Some(format!(
+                "artifact exceeded the {timeout_seconds} second launch timeout and was terminated"
+            )),
+            exit_code: status.as_ref().and_then(ExitStatus::code),
+            timed_out: true,
+        },
+        CaptureOutcome::LaunchFailed { error } => LaunchAssessment {
+            outcome: "launch_failure",
+            failure_kind: Some("spawn_failed".to_owned()),
+            message: Some(format!(
+                "failed to launch artifact without elevation or a shell: {error}"
+            )),
+            exit_code: None,
+            timed_out: false,
+        },
+    }
+}
+
+fn apply_log_assessment(
+    assessment: &mut LaunchAssessment,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    options: &LaunchOptions,
+) {
+    if assessment.failure_kind.is_some() {
+        return;
+    }
+    let diagnostics =
+        collect_log_diagnostics(stdout_path, stderr_path, options.expected_stdout.as_deref());
+    if let Some(error) = diagnostics.read_error {
+        assessment.failure_kind = Some("log_read_failed".to_owned());
+        assessment.message = Some(error);
+    } else if assessment.exit_code != Some(0) {
+        assessment.failure_kind = Some("exit_nonzero".to_owned());
+        assessment.message = Some(format!(
+            "artifact exited with code {}: {}",
+            assessment
+                .exit_code
+                .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
+            summarize_output(&diagnostics.stderr_prefix, "no stderr output")
+        ));
+    } else if options.expected_stdout.is_some() && diagnostics.stdout_matches_expected != Some(true)
+    {
+        assessment.failure_kind = Some("stdout_mismatch".to_owned());
+        assessment.message = Some(format!(
+            "artifact stdout did not match expected output; first line was '{}'",
+            summarize_output(&diagnostics.stdout_prefix, "no stdout output")
+        ));
+    }
+}
+
+fn apply_integrity_assessment(
+    assessment: &mut LaunchAssessment,
+    artifact_path: &Path,
+    artifact_hash: &str,
+) {
+    if assessment.failure_kind.is_some() {
+        return;
+    }
+    match sha256_file(artifact_path) {
+        Ok(current_hash) if current_hash != artifact_hash => {
+            assessment.failure_kind = Some("artifact_changed".to_owned());
+            assessment.message = Some("launch artifact changed while it was running".to_owned());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            assessment.failure_kind = Some("artifact_rehash_failed".to_owned());
+            assessment.message = Some(format!(
+                "failed to rehash launch artifact after exit: {error}"
+            ));
+        }
+    }
 }
 
 const LOG_DIAGNOSTIC_PREFIX_BYTES: u64 = 8 * 1024;
