@@ -6,11 +6,11 @@ Lucia PortKit is an orchestration and evidence harness. It is not a PS5 translat
 
 ## What works today
 
-**Nothing is converted, booted, or playable yet.** The repository currently contains project documentation and licensing only.
+**Nothing is converted, booted, or playable yet.** The repository currently contains project documentation, licensing, and CLI input validation only.
 
 | Area | Status today | Tracking |
 | --- | --- | --- |
-| Rust CLI input validation | Not implemented | [#2](https://github.com/rmems/lucia-portkit/issues/2) |
+| Rust CLI input validation | Implemented; validates explicit input and work-directory paths without invoking a backend | [#2](https://github.com/rmems/lucia-portkit/issues/2) |
 | AnyPS5 conversion pipeline and provenance manifest | Not implemented | [#3](https://github.com/rmems/lucia-portkit/issues/3) |
 | Converted-fixture launch diagnostics | Not implemented | [#4](https://github.com/rmems/lucia-portkit/issues/4) |
 | Clean Windows CI workflow | Not implemented | [#5](https://github.com/rmems/lucia-portkit/issues/5) |
@@ -36,11 +36,17 @@ Lucia PortKit owns only the Rust orchestration layer:
 
 ### Supported today
 
-No conversion input is supported yet because the CLI and conversion pipeline do not exist.
+The `validate` command accepts an explicit input path and work-directory path. The input must be an existing regular file with a `.elf` or `.bin` extension and ELF magic bytes. The work directory must already exist. Validation is read-only and does not invoke a backend.
+
+```powershell
+lucia-portkit validate --input ".\fixture input.elf" --work-dir ".\work dir"
+```
+
+No conversion input is supported yet because the conversion pipeline does not exist.
 
 ### Planned for v0.1
 
-The v0.1 end-to-end fixture must be redistributable and suitable for public CI. The CLI will require explicit input and work-directory paths and must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
+The v0.1 end-to-end fixture must be redistributable and suitable for public CI. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
 
 The backend is never downloaded automatically by the conversion pipeline. The operator or CI environment must install or select it explicitly.
 
