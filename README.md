@@ -14,7 +14,7 @@ Lucia PortKit is an orchestration and evidence harness. It is not a PS5 translat
 | AnyPS5 conversion pipeline and provenance manifest | Implemented for a pinned external relinker; tested with a synthetic fixture and stub failure cases | [#3](https://github.com/rmems/lucia-portkit/issues/3) |
 | Synthetic fixture reproducibility | Implemented deterministic generator with expected-hash regression coverage and a focused Windows CI job | [#11](https://github.com/rmems/lucia-portkit/issues/11) |
 | Converted-fixture launch diagnostics | Implemented for direct no-shell launch with stdout/stderr, exit, elapsed-time, and timeout evidence | [#4](https://github.com/rmems/lucia-portkit/issues/4) |
-| Clean Windows CI workflow | Not implemented | [#5](https://github.com/rmems/lucia-portkit/issues/5) |
+| Clean Windows CI workflow | Implemented for validation, pinned-backend conversion, launch, expected-output verification, and non-proprietary evidence publication | [#5](https://github.com/rmems/lucia-portkit/issues/5) |
 | GTA VI first boot research | Blocked on v0.1 and suitable lawful inputs | [#6](https://github.com/rmems/lucia-portkit/issues/6) |
 | RTX 5080 frame-time baseline | Blocked on repeatable rendered gameplay | [#7](https://github.com/rmems/lucia-portkit/issues/7) |
 
@@ -63,7 +63,7 @@ Launch evidence is deterministic inside the work directory: `<artifact-stem>.lau
 
 `tests/fixtures/lucia-minimal.elf` is the redistributable synthetic v0.1 fixture. It contains no Sony, game, firmware, key, SDK, or upstream project material. It exercises orchestration only; it is not a game and is not boot evidence. `tests/fixtures/README.md` documents the deterministic regeneration command, Rust tool version, expected SHA-256, and focused Windows CI drift check.
 
-### Remaining for v0.1
+### Windows CI evidence
 
 The v0.1 end-to-end workflow is exercised by Windows CI. The Rust validation job is explicitly labeled as using only stub-backend tests, while the separate end-to-end job provisions the pinned AnyPS5 v0.1.5 backend outside Lucia, verifies the backend SHA-256, validates, converts, launches the synthetic fixture, verifies expected output, and publishes only manifests and non-proprietary text logs. The synthetic fixture is reproducible from its deterministic generator. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
 
