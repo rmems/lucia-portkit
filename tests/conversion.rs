@@ -211,6 +211,30 @@ fn zero_exit_without_output_is_never_reported_as_success() {
     assert_eq!(manifest["result"]["exit_code"], 0);
 }
 
+#[cfg(windows)]
+#[test]
+fn dangling_symlink_at_artifact_path_is_rejected_before_launching_the_backend() {
+    let test_dir = TestDir::new("dangling symlink");
+    let input = copy_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let missing_target = test_dir.path().join("missing symlink target");
+    if let Err(error) = std::os::windows::fs::symlink_file(&missing_target, stdout_path(&work_dir))
+    {
+        eprintln!("skipping dangling-symlink assertion; symlink creation unavailable: {error}");
+        return;
+    }
+
+    let output = run_convert(&input, &work_dir, &[]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(&output).contains("already exists"),
+        "unexpected stderr: {}",
+        stderr_text(&output)
+    );
+    assert!(!manifest_path(&work_dir).exists());
+}
+
 #[test]
 fn existing_output_is_rejected_before_launching_the_backend() {
     let test_dir = TestDir::new("output collision");

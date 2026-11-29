@@ -3,6 +3,7 @@
 use crate::validate::validate_paths;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -100,7 +101,7 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
     ));
 
     for path in [&output_path, &manifest_path, &stdout_path, &stderr_path] {
-        if path.exists() {
+        if artifact_entry_exists(path) {
             return Err(format!(
                 "conversion artifact '{}' already exists; use a clean work directory",
                 path.display()
@@ -114,10 +115,10 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
         .map_err(|error| format!("failed to hash backend executable: {error}"))?;
 
     let conversion_args = vec![
-        "--windows".to_owned(),
-        "--skip-sce-module".to_owned(),
-        validated.input_path.to_string_lossy().into_owned(),
-        output_path.to_string_lossy().into_owned(),
+        OsString::from("--windows"),
+        OsString::from("--skip-sce-module"),
+        validated.input_path.clone().into_os_string(),
+        output_path.clone().into_os_string(),
     ];
 
     let mut reported_revision = None;
@@ -249,7 +250,10 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
         output: output_info,
         command: CommandProvenance {
             program: backend_path.to_string_lossy().into_owned(),
-            args: conversion_args,
+            args: conversion_args
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect(),
             uses_shell: false,
         },
         logs: LogProvenance {
@@ -296,6 +300,14 @@ fn prepare_backend_path(backend: &Path) -> Result<PathBuf, String> {
             backend.display()
         )
     })
+}
+
+fn artifact_entry_exists(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 fn artifact_stem(input: &Path) -> String {
