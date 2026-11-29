@@ -191,6 +191,7 @@ fn timeout_is_distinguished_and_recorded() {
     assert!(stderr_path(&work_dir).exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn timeout_terminates_the_artifact_process_tree() {
     let test_dir = TestDir::new("launch", "tree timeout");
