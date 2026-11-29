@@ -214,7 +214,9 @@ fn assert_process_tree_timeout(test_name: &str, marker_name: &str, parent_hangs:
     let work_dir = work_dir(&test_dir);
     let marker = test_dir.path().join(marker_name);
     let marker_value = marker.to_string_lossy().into_owned();
+    let artifact_value = artifact.to_string_lossy().into_owned();
     let mut environment = vec![
+        ("LUCIA_LAUNCH_FIXTURE_PROGRAM", artifact_value.as_str()),
         ("LUCIA_LAUNCH_FIXTURE_SPAWN_HANGING_CHILD", "1"),
         (
             "LUCIA_LAUNCH_FIXTURE_CHILD_DELAYED_WRITE",

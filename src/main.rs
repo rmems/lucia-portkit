@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lucia_portkit::convert::{ConvertOptions, convert};
-use lucia_portkit::launch::{DEFAULT_LAUNCH_TIMEOUT_SECONDS, LaunchOptions, launch};
+use lucia_portkit::convert::{ConversionOutcome, ConvertOptions, convert};
+use lucia_portkit::launch::{DEFAULT_LAUNCH_TIMEOUT_SECONDS, LaunchOptions, LaunchOutcome, launch};
 use lucia_portkit::validate::validate_paths;
 use std::env;
 use std::ffi::OsString;
@@ -61,52 +61,83 @@ fn run_validate(input: &Path, work_dir: &Path) -> i32 {
 }
 
 fn run_convert(options: &ConvertOptions) -> i32 {
-    match convert(options) {
-        Ok(outcome) if outcome.success => {
-            println!("conversion: ok");
-            println!("output: {}", outcome.output_path.display());
-            println!("manifest: {}", outcome.manifest_path.display());
-            0
-        }
-        Ok(outcome) => {
-            eprintln!(
-                "conversion error: {}",
-                outcome
-                    .message
-                    .as_deref()
-                    .unwrap_or("conversion failed without a backend diagnostic")
-            );
-            eprintln!("manifest: {}", outcome.manifest_path.display());
-            1
-        }
-        Err(error) => {
-            eprintln!("conversion error: {error}");
-            1
-        }
-    }
+    report_outcome(
+        convert(options),
+        "conversion",
+        "output",
+        "conversion failed without a backend diagnostic",
+    )
 }
 
 fn run_launch(options: &LaunchOptions) -> i32 {
-    match launch(options) {
-        Ok(outcome) if outcome.success => {
-            println!("launch: ok");
-            println!("artifact: {}", outcome.artifact_path.display());
-            println!("manifest: {}", outcome.manifest_path.display());
+    report_outcome(
+        launch(options),
+        "launch",
+        "artifact",
+        "launch failed without a diagnostic",
+    )
+}
+
+trait CliOutcome {
+    fn success(&self) -> bool;
+    fn result_path(&self) -> &Path;
+    fn manifest_path(&self) -> &Path;
+    fn message(&self) -> Option<&str>;
+}
+
+impl CliOutcome for ConversionOutcome {
+    fn success(&self) -> bool {
+        self.success
+    }
+    fn result_path(&self) -> &Path {
+        &self.output_path
+    }
+    fn manifest_path(&self) -> &Path {
+        &self.manifest_path
+    }
+    fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+}
+
+impl CliOutcome for LaunchOutcome {
+    fn success(&self) -> bool {
+        self.success
+    }
+    fn result_path(&self) -> &Path {
+        &self.artifact_path
+    }
+    fn manifest_path(&self) -> &Path {
+        &self.manifest_path
+    }
+    fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+}
+
+fn report_outcome<T: CliOutcome>(
+    result: Result<T, String>,
+    operation: &str,
+    path_label: &str,
+    fallback: &str,
+) -> i32 {
+    match result {
+        Ok(outcome) if outcome.success() => {
+            println!("{operation}: ok");
+            println!("{path_label}: {}", outcome.result_path().display());
+            println!("manifest: {}", outcome.manifest_path().display());
             0
         }
         Ok(outcome) => {
             eprintln!(
-                "launch error: {}",
-                outcome
-                    .message
-                    .as_deref()
-                    .unwrap_or("launch failed without a diagnostic")
+                "{operation} error: {}",
+                outcome.message().unwrap_or(fallback)
             );
-            eprintln!("manifest: {}", outcome.manifest_path.display());
+            eprintln!("manifest: {}", outcome.manifest_path().display());
             1
         }
         Err(error) => {
-            eprintln!("launch error: {error}");
+            eprintln!("{operation} error: {error}");
             1
         }
     }
@@ -247,6 +278,15 @@ fn parse_launch_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseO
         }
     }
 
+    build_launch_outcome(artifact, work_dir, timeout_seconds, expected_stdout)
+}
+
+fn build_launch_outcome(
+    artifact: Option<PathBuf>,
+    work_dir: Option<PathBuf>,
+    timeout_seconds: u64,
+    expected_stdout: Option<String>,
+) -> Result<ParseOutcome, String> {
     let artifact = artifact.ok_or_else(|| "missing required --artifact <EXE>".to_owned())?;
     let work_dir = work_dir.ok_or_else(|| "missing required --work-dir <DIR>".to_owned())?;
     Ok(ParseOutcome::Launch(LaunchOptions {
@@ -269,12 +309,29 @@ fn parse_launch_argument(
     args: &mut impl Iterator<Item = OsString>,
     argument: &OsString,
 ) -> Result<LaunchArgument, String> {
+    if let Some(parsed) = parse_launch_path_argument(args, argument)? {
+        return Ok(parsed);
+    }
+    parse_other_launch_argument(args, argument)
+}
+
+fn parse_launch_path_argument(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+) -> Result<Option<LaunchArgument>, String> {
     if let Some(value) = option_value(args, argument, "--artifact")? {
-        return Ok(LaunchArgument::Artifact(PathBuf::from(value)));
+        return Ok(Some(LaunchArgument::Artifact(PathBuf::from(value))));
     }
     if let Some(value) = option_value(args, argument, "--work-dir")? {
-        return Ok(LaunchArgument::WorkDir(PathBuf::from(value)));
+        return Ok(Some(LaunchArgument::WorkDir(PathBuf::from(value))));
     }
+    Ok(None)
+}
+
+fn parse_other_launch_argument(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+) -> Result<LaunchArgument, String> {
     if let Some(value) = option_value(args, argument, "--timeout-seconds")? {
         return parse_timeout(&value).map(LaunchArgument::Timeout);
     }
