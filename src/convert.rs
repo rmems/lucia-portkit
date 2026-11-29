@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::elf::{elf_soname, is_elf_file};
+use crate::elf::{ElfModuleIdentity, elf_module_identity, is_elf_file};
 use crate::evidence::{
     artifact_entry_exists, artifact_stem, create_new_file, elapsed_millis, sha256_file,
     summarize_output, unix_seconds, write_new_file,
@@ -210,7 +210,7 @@ struct ModuleCandidate {
     file_name: String,
     input_hash: String,
     input_size_bytes: u64,
-    soname: Option<String>,
+    identity: ElfModuleIdentity,
 }
 
 struct ConversionPaths {
@@ -358,7 +358,7 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
         })?
         .len();
     Ok(Some(ModuleCandidate {
-        soname: elf_soname(&input_path),
+        identity: elf_module_identity(&input_path).unwrap_or_default(),
         input_path,
         file_name,
         input_hash,
@@ -367,14 +367,18 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
 }
 
 fn is_backup_copy(candidate: &ModuleCandidate, candidates: &[ModuleCandidate]) -> bool {
-    let Some(soname) = candidate.soname.as_deref() else {
-        return false;
-    };
     candidates.iter().any(|other| {
         other.file_name != candidate.file_name
             && candidate.file_name.starts_with(&other.file_name)
-            && other.soname.as_deref() == Some(soname)
+            && same_module_identity(&candidate.identity, &other.identity)
     })
+}
+
+fn same_module_identity(left: &ElfModuleIdentity, right: &ElfModuleIdentity) -> bool {
+    if left.soname.is_some() || right.soname.is_some() {
+        return left.soname == right.soname;
+    }
+    !left.module_names.is_empty() && left.module_names == right.module_names
 }
 
 fn prepare_module(
