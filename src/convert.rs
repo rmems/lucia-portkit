@@ -515,8 +515,7 @@ fn assess_successful_version_probe(
         assessment.fail(
             "backend_version_unrecognized",
             format!(
-                "backend --version output exceeded the {} byte parse limit and cannot be treated as complete",
-                VERSION_OUTPUT_MAX_BYTES
+                "backend --version output exceeded the {VERSION_OUTPUT_MAX_BYTES} byte parse limit and cannot be treated as complete"
             ),
         );
         return;
