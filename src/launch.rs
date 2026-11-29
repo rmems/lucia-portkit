@@ -144,7 +144,7 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
         CaptureOutcome::Timeout { status } => {
             outcome = "timeout";
             timed_out = true;
-            exit_code = status.as_ref().and_then(|status| status.code());
+            exit_code = status.as_ref().and_then(ExitStatus::code);
             failure_kind = Some("timeout".to_owned());
             message = Some(format!(
                 "artifact exceeded the {} second launch timeout and was terminated",

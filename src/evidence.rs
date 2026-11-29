@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -28,7 +29,7 @@ pub(crate) fn artifact_entry_exists(path: &Path) -> Result<bool, std::io::Error>
 
 pub(crate) fn artifact_stem(path: &Path, fallback: &str) -> String {
     path.file_stem()
-        .and_then(|stem| stem.to_str())
+        .and_then(OsStr::to_str)
         .filter(|stem| !stem.is_empty())
         .unwrap_or(fallback)
         .to_owned()
