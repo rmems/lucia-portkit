@@ -11,7 +11,7 @@ The fixture is generated deterministically by `src/bin/lucia-fixture-generator.r
 From a clean checkout, regenerate it with Rust 1.88.0 or newer and the matching Cargo release (the crate MSRV in `Cargo.toml`):
 
 ```powershell
-cargo run --locked --bin lucia-fixture-generator -- .\tests\fixtures\lucia-minimal.elf
+cargo run --locked --bin lucia-fixture-generator
 ```
 
 Run from the repository root, the generator overwrites only the canonical checked-in fixture path. It has no timestamp, host-path, random, or network input, so repeated runs must produce exactly 20,480 bytes with SHA-256:
