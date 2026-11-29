@@ -194,56 +194,42 @@ fn timeout_is_distinguished_and_recorded() {
 #[cfg(windows)]
 #[test]
 fn timeout_terminates_the_artifact_process_tree() {
-    let test_dir = TestDir::new("launch", "tree timeout");
-    let artifact = copy_artifact(&test_dir);
-    let work_dir = work_dir(&test_dir);
-    let marker = test_dir.path().join("descendant-survived.txt");
-    let marker_value = marker.to_string_lossy().into_owned();
-
-    let output = run_launch(
-        &artifact,
-        &work_dir,
-        &["--timeout-seconds", "1"],
-        &[
-            ("LUCIA_LAUNCH_FIXTURE_HANG", "1"),
-            ("LUCIA_LAUNCH_FIXTURE_SPAWN_HANGING_CHILD", "1"),
-            (
-                "LUCIA_LAUNCH_FIXTURE_CHILD_DELAYED_WRITE",
-                marker_value.as_str(),
-            ),
-        ],
-    );
-
-    assert!(!output.status.success());
-    let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["result"]["failure_kind"], "timeout");
-    thread::sleep(Duration::from_millis(2_500));
-    assert!(
-        !marker.exists(),
-        "descendant survived timeout and wrote its marker"
-    );
+    assert_process_tree_timeout("tree timeout", "descendant-survived.txt", true);
 }
 
 #[cfg(windows)]
 #[test]
 fn exited_leader_with_descendant_is_timeout_not_completed() {
-    let test_dir = TestDir::new("launch", "tree completion");
+    assert_process_tree_timeout(
+        "tree completion",
+        "descendant-survived-completion.txt",
+        false,
+    );
+}
+
+#[cfg(windows)]
+fn assert_process_tree_timeout(test_name: &str, marker_name: &str, parent_hangs: bool) {
+    let test_dir = TestDir::new("launch", test_name);
     let artifact = copy_artifact(&test_dir);
     let work_dir = work_dir(&test_dir);
-    let marker = test_dir.path().join("descendant-survived-completion.txt");
+    let marker = test_dir.path().join(marker_name);
     let marker_value = marker.to_string_lossy().into_owned();
+    let mut environment = vec![
+        ("LUCIA_LAUNCH_FIXTURE_SPAWN_HANGING_CHILD", "1"),
+        (
+            "LUCIA_LAUNCH_FIXTURE_CHILD_DELAYED_WRITE",
+            marker_value.as_str(),
+        ),
+    ];
+    if parent_hangs {
+        environment.push(("LUCIA_LAUNCH_FIXTURE_HANG", "1"));
+    }
 
     let output = run_launch(
         &artifact,
         &work_dir,
         &["--timeout-seconds", "1"],
-        &[
-            ("LUCIA_LAUNCH_FIXTURE_SPAWN_HANGING_CHILD", "1"),
-            (
-                "LUCIA_LAUNCH_FIXTURE_CHILD_DELAYED_WRITE",
-                marker_value.as_str(),
-            ),
-        ],
+        environment.as_slice(),
     );
 
     assert!(!output.status.success());

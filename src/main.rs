@@ -5,7 +5,7 @@ use lucia_portkit::launch::{DEFAULT_LAUNCH_TIMEOUT_SECONDS, LaunchOptions, launc
 use lucia_portkit::validate::validate_paths;
 use std::env;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 const USAGE: &str = "Usage:
@@ -30,68 +30,84 @@ where
             println!("{USAGE}");
             0
         }
-        Ok(ParseOutcome::Validate { input, work_dir }) => match validate_paths(&input, &work_dir) {
-            Ok(report) => {
-                println!("validation: ok");
-                println!("input: {}", report.input_path.display());
-                println!("work_dir: {}", report.work_dir_path.display());
-                println!("input_size_bytes: {}", report.input_size_bytes);
-                0
-            }
-            Err(error) => {
-                eprintln!("validation error: {error}");
-                1
-            }
-        },
-        Ok(ParseOutcome::Convert(options)) => match convert(&options) {
-            Ok(outcome) if outcome.success => {
-                println!("conversion: ok");
-                println!("output: {}", outcome.output_path.display());
-                println!("manifest: {}", outcome.manifest_path.display());
-                0
-            }
-            Ok(outcome) => {
-                eprintln!(
-                    "conversion error: {}",
-                    outcome
-                        .message
-                        .as_deref()
-                        .unwrap_or("conversion failed without a backend diagnostic")
-                );
-                eprintln!("manifest: {}", outcome.manifest_path.display());
-                1
-            }
-            Err(error) => {
-                eprintln!("conversion error: {error}");
-                1
-            }
-        },
-        Ok(ParseOutcome::Launch(options)) => match launch(&options) {
-            Ok(outcome) if outcome.success => {
-                println!("launch: ok");
-                println!("artifact: {}", outcome.artifact_path.display());
-                println!("manifest: {}", outcome.manifest_path.display());
-                0
-            }
-            Ok(outcome) => {
-                eprintln!(
-                    "launch error: {}",
-                    outcome
-                        .message
-                        .as_deref()
-                        .unwrap_or("launch failed without a diagnostic")
-                );
-                eprintln!("manifest: {}", outcome.manifest_path.display());
-                1
-            }
-            Err(error) => {
-                eprintln!("launch error: {error}");
-                1
-            }
-        },
+        Ok(ParseOutcome::Validate { input, work_dir }) => run_validate(&input, &work_dir),
+        Ok(ParseOutcome::Convert(options)) => run_convert(&options),
+        Ok(ParseOutcome::Launch(options)) => run_launch(&options),
         Err(error) => {
-            eprintln!("error: {error}\n\n{USAGE}");
+            eprintln!(
+                "error: {error}
+
+{USAGE}"
+            );
             2
+        }
+    }
+}
+
+fn run_validate(input: &Path, work_dir: &Path) -> i32 {
+    match validate_paths(input, work_dir) {
+        Ok(report) => {
+            println!("validation: ok");
+            println!("input: {}", report.input_path.display());
+            println!("work_dir: {}", report.work_dir_path.display());
+            println!("input_size_bytes: {}", report.input_size_bytes);
+            0
+        }
+        Err(error) => {
+            eprintln!("validation error: {error}");
+            1
+        }
+    }
+}
+
+fn run_convert(options: &ConvertOptions) -> i32 {
+    match convert(options) {
+        Ok(outcome) if outcome.success => {
+            println!("conversion: ok");
+            println!("output: {}", outcome.output_path.display());
+            println!("manifest: {}", outcome.manifest_path.display());
+            0
+        }
+        Ok(outcome) => {
+            eprintln!(
+                "conversion error: {}",
+                outcome
+                    .message
+                    .as_deref()
+                    .unwrap_or("conversion failed without a backend diagnostic")
+            );
+            eprintln!("manifest: {}", outcome.manifest_path.display());
+            1
+        }
+        Err(error) => {
+            eprintln!("conversion error: {error}");
+            1
+        }
+    }
+}
+
+fn run_launch(options: &LaunchOptions) -> i32 {
+    match launch(options) {
+        Ok(outcome) if outcome.success => {
+            println!("launch: ok");
+            println!("artifact: {}", outcome.artifact_path.display());
+            println!("manifest: {}", outcome.manifest_path.display());
+            0
+        }
+        Ok(outcome) => {
+            eprintln!(
+                "launch error: {}",
+                outcome
+                    .message
+                    .as_deref()
+                    .unwrap_or("launch failed without a diagnostic")
+            );
+            eprintln!("manifest: {}", outcome.manifest_path.display());
+            1
+        }
+        Err(error) => {
+            eprintln!("launch error: {error}");
+            1
         }
     }
 }
@@ -222,45 +238,69 @@ fn parse_launch_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseO
     let mut expected_stdout = None;
 
     while let Some(argument) = args.next() {
-        if argument == "--artifact" {
-            artifact = Some(PathBuf::from(take_value(args, "--artifact")?));
-        } else if let Some(value) = inline_value(&argument, "--artifact") {
-            artifact = Some(PathBuf::from(value));
-        } else if argument == "--work-dir" {
-            work_dir = Some(PathBuf::from(take_value(args, "--work-dir")?));
-        } else if let Some(value) = inline_value(&argument, "--work-dir") {
-            work_dir = Some(PathBuf::from(value));
-        } else if argument == "--timeout-seconds" {
-            timeout_seconds = parse_timeout(&take_value(args, "--timeout-seconds")?)?;
-        } else if let Some(value) = inline_value(&argument, "--timeout-seconds") {
-            timeout_seconds = parse_timeout(&value)?;
-        } else if argument == "--expect-stdout" {
-            expected_stdout = Some(
-                take_value(args, "--expect-stdout")?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        } else if let Some(value) = inline_value(&argument, "--expect-stdout") {
-            expected_stdout = Some(value.to_string_lossy().into_owned());
-        } else if argument == "--help" || argument == "-h" {
-            return Ok(ParseOutcome::Help);
-        } else {
-            return Err(format!(
-                "unexpected argument '{}'",
-                argument.to_string_lossy()
-            ));
+        match parse_launch_argument(args, &argument)? {
+            LaunchArgument::Artifact(value) => artifact = Some(value),
+            LaunchArgument::WorkDir(value) => work_dir = Some(value),
+            LaunchArgument::Timeout(value) => timeout_seconds = value,
+            LaunchArgument::ExpectedStdout(value) => expected_stdout = Some(value),
+            LaunchArgument::Help => return Ok(ParseOutcome::Help),
         }
     }
 
     let artifact = artifact.ok_or_else(|| "missing required --artifact <EXE>".to_owned())?;
     let work_dir = work_dir.ok_or_else(|| "missing required --work-dir <DIR>".to_owned())?;
-
     Ok(ParseOutcome::Launch(LaunchOptions {
         artifact,
         work_dir,
         timeout_seconds,
         expected_stdout,
     }))
+}
+
+enum LaunchArgument {
+    Artifact(PathBuf),
+    WorkDir(PathBuf),
+    Timeout(u64),
+    ExpectedStdout(String),
+    Help,
+}
+
+fn parse_launch_argument(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+) -> Result<LaunchArgument, String> {
+    if let Some(value) = option_value(args, argument, "--artifact")? {
+        return Ok(LaunchArgument::Artifact(PathBuf::from(value)));
+    }
+    if let Some(value) = option_value(args, argument, "--work-dir")? {
+        return Ok(LaunchArgument::WorkDir(PathBuf::from(value)));
+    }
+    if let Some(value) = option_value(args, argument, "--timeout-seconds")? {
+        return parse_timeout(&value).map(LaunchArgument::Timeout);
+    }
+    if let Some(value) = option_value(args, argument, "--expect-stdout")? {
+        return Ok(LaunchArgument::ExpectedStdout(
+            value.to_string_lossy().into_owned(),
+        ));
+    }
+    if argument == "--help" || argument == "-h" {
+        return Ok(LaunchArgument::Help);
+    }
+    Err(format!(
+        "unexpected argument '{}'",
+        argument.to_string_lossy()
+    ))
+}
+
+fn option_value(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+    flag: &str,
+) -> Result<Option<OsString>, String> {
+    if argument == flag {
+        return take_value(args, flag).map(Some);
+    }
+    Ok(inline_value(argument, flag))
 }
 
 fn parse_timeout(value: &OsString) -> Result<u64, String> {
