@@ -664,7 +664,11 @@ fn move_file_no_replace(source: &Path, target: &Path) -> io::Result<()> {
 #[cfg(not(windows))]
 fn move_file_no_replace(source: &Path, target: &Path) -> io::Result<()> {
     fs::hard_link(source, target)?;
-    fs::remove_file(source)
+    if let Err(error) = fs::remove_file(source) {
+        let _ = fs::remove_file(target);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn read_log_prefix(path: &Path) -> io::Result<Vec<u8>> {
