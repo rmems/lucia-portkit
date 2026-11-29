@@ -12,18 +12,29 @@ jobs:
   rust-validation:
     name: Rust validation (stub-backend tests only)
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust MSRV
         run: rustup toolchain install 1.88.0 --profile minimal
       - name: Install Rust components
-        run: rustup component add --toolchain 1.88.0 rustfmt clippy
+        run: rustup component add --toolchain 1.88.0 rustfmt clippy llvm-tools-preview
       - name: Rust format
         run: cargo +1.88.0 fmt --check
       - name: Rust lint
         run: cargo +1.88.0 clippy --all-targets --locked -- -D warnings
-      - name: Unit and integration tests (stub backend)
-        run: cargo +1.88.0 test --locked
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@d7fc31c26763d448f2a8836afda46149eac7705d # cargo-llvm-cov
+      - name: Unit and integration tests with coverage (stub backend)
+        run: cargo +1.88.0 llvm-cov --locked --lcov --output-path lcov.info
+      - name: Upload coverage to Qlty
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
+        uses: qltysh/qlty-action/coverage@fce2563ad8717eb493d3e387eefe4e262f9cef40 # v2
+        with:
+          oidc: true
+          files: lcov.info
 
   windows-end-to-end:
     name: Windows end-to-end fixture (pinned AnyPS5, non-proprietary)
