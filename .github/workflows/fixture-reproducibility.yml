@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write # Qlty coverage upload via OIDC
 
 jobs:
   windows-fixture-only:
@@ -15,6 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust MSRV
-        run: rustup toolchain install 1.88.0 --profile minimal
+        run: rustup toolchain install 1.88.0 --profile minimal --component llvm-tools-preview
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
       - name: Regenerate fixture twice and verify SHA-256 drift
-        run: cargo +1.88.0 test --locked --test fixture_reproducibility
+        run: cargo +1.88.0 llvm-cov --locked --test fixture_reproducibility --lcov --output-path lcov.info
+      - name: Upload coverage to Qlty
+        if: ${{ !github.event.pull_request.head.repo.fork }}
+        uses: qltysh/qlty-action/coverage@v2
+        with:
+          oidc: true
+          files: lcov.info
