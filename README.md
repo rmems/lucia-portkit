@@ -12,6 +12,7 @@ Lucia PortKit is an orchestration and evidence harness. It is not a PS5 translat
 | --- | --- | --- |
 | Rust CLI input validation | Implemented; validates explicit input and work-directory paths without invoking a backend | [#2](https://github.com/rmems/lucia-portkit/issues/2) |
 | AnyPS5 conversion pipeline and provenance manifest | Implemented for a pinned external relinker; tested with a synthetic fixture and stub failure cases | [#3](https://github.com/rmems/lucia-portkit/issues/3) |
+| Synthetic fixture reproducibility | Implemented deterministic generator with expected-hash regression coverage and a focused Windows CI job | [#11](https://github.com/rmems/lucia-portkit/issues/11) |
 | Converted-fixture launch diagnostics | Not implemented | [#4](https://github.com/rmems/lucia-portkit/issues/4) |
 | Clean Windows CI workflow | Not implemented | [#5](https://github.com/rmems/lucia-portkit/issues/5) |
 | GTA VI first boot research | Blocked on v0.1 and suitable lawful inputs | [#6](https://github.com/rmems/lucia-portkit/issues/6) |
@@ -52,7 +53,7 @@ Lucia validates input, backend, and output paths before launching the backend. I
 
 A successful conversion writes `<input-stem>.converted.exe` plus `<input-stem>.conversion-manifest.json` and stdout/stderr logs. The manifest schema is versioned with `schema_version: 1` and records the expected and reported backend revision, executable path and SHA-256, input and output paths/hashes/sizes, command arguments, result, failure classification, elapsed time, and whether the backend was declared a test stub with `--stub-backend`.
 
-`tests/fixtures/lucia-minimal.elf` is the redistributable synthetic v0.1 fixture. It contains no Sony, game, firmware, key, SDK, or upstream project material. It exercises orchestration only; it is not a game and is not boot evidence.
+`tests/fixtures/lucia-minimal.elf` is the redistributable synthetic v0.1 fixture. It contains no Sony, game, firmware, key, SDK, or upstream project material. It exercises orchestration only; it is not a game and is not boot evidence. `tests/fixtures/README.md` documents the deterministic regeneration command, Rust tool version, expected SHA-256, and focused Windows CI drift check.
 
 ### Remaining for v0.1
 
