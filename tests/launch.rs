@@ -226,7 +226,7 @@ fn timeout_terminates_the_artifact_process_tree() {
 
 #[cfg(windows)]
 #[test]
-fn completed_launch_terminates_the_artifact_process_tree() {
+fn exited_leader_with_descendant_is_timeout_not_completed() {
     let test_dir = TestDir::new("launch", "tree completion");
     let artifact = copy_artifact(&test_dir);
     let work_dir = work_dir(&test_dir);
@@ -236,7 +236,7 @@ fn completed_launch_terminates_the_artifact_process_tree() {
     let output = run_launch(
         &artifact,
         &work_dir,
-        &[],
+        &["--timeout-seconds", "1"],
         &[
             ("LUCIA_LAUNCH_FIXTURE_SPAWN_HANGING_CHILD", "1"),
             (
@@ -246,17 +246,13 @@ fn completed_launch_terminates_the_artifact_process_tree() {
         ],
     );
 
-    assert!(
-        output.status.success(),
-        "unexpected stderr: {}",
-        stderr_text(&output)
-    );
+    assert!(!output.status.success());
     let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["result"]["status"], "success");
+    assert_eq!(manifest["result"]["failure_kind"], "timeout");
     thread::sleep(Duration::from_millis(2_500));
     assert!(
         !marker.exists(),
-        "descendant survived completed launch and wrote its marker"
+        "descendant survived process-tree timeout and wrote its marker"
     );
 }
 
