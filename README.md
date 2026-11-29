@@ -65,7 +65,7 @@ Launch evidence is deterministic inside the work directory: `<artifact-stem>.lau
 
 ### Remaining for v0.1
 
-The v0.1 end-to-end workflow must still be proven from a clean Windows CI runner. The synthetic fixture is reproducible from its deterministic generator; the remaining evidence gap is clean-runner validation, conversion, launch, and expected-output verification without proprietary inputs. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
+The v0.1 end-to-end workflow is exercised by Windows CI. The Rust validation job is explicitly labeled as using only stub-backend tests, while the separate end-to-end job provisions the pinned AnyPS5 v0.1.5 backend outside Lucia, verifies the backend SHA-256, validates, converts, launches the synthetic fixture, verifies expected output, and publishes only manifests and non-proprietary text logs. The synthetic fixture is reproducible from its deterministic generator. Validation failures must reject missing files, unsupported formats, and unsafe outputs before starting any backend process.
 
 The backend is never downloaded automatically by the conversion pipeline. The operator or CI environment must install or select it explicitly.
 
