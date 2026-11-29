@@ -337,46 +337,78 @@ fn probe_backend_revision(
     assessment
 }
 
-fn assess_version_probe_outcome(
-    prepared: &PreparedConversion,
-    options: &ConvertOptions,
+struct BackendOutcomeLabels {
+    process_description: &'static str,
+    timeout_kind: &'static str,
+    spawn_kind: &'static str,
+    wait_kind: &'static str,
+}
+
+fn assess_backend_outcome(
     outcome: Result<ProcessCaptureOutcome, String>,
+    labels: BackendOutcomeLabels,
+    timeout_seconds: u64,
     assessment: &mut ConversionAssessment,
+    on_completed: impl FnOnce(ExitStatus, &mut ConversionAssessment),
 ) {
     match outcome {
-        Ok(ProcessCaptureOutcome::Completed { status }) if status.success() => {
-            assess_successful_version_probe(prepared, options, assessment);
-        }
-        Ok(ProcessCaptureOutcome::Completed { status }) => {
-            assess_failed_version_status(prepared, status, assessment);
-        }
+        Ok(ProcessCaptureOutcome::Completed { status }) => on_completed(status, assessment),
         Ok(ProcessCaptureOutcome::Timeout { status }) => {
             assess_probe_timeout(
                 assessment,
                 status,
-                "backend_version_timeout",
+                labels.timeout_kind,
                 format!(
-                    "backend --version exceeded the {} second timeout and was terminated",
-                    options.version_timeout_seconds
+                    "{} exceeded the {} second timeout and was terminated",
+                    labels.process_description, timeout_seconds
                 ),
             );
         }
         Ok(ProcessCaptureOutcome::SpawnFailed { error }) => {
             assessment.fail(
-                "backend_version_check_failed",
-                format!("failed to launch backend --version: {error}"),
+                labels.spawn_kind,
+                format!("failed to launch {}: {error}", labels.process_description),
             );
         }
         Ok(ProcessCaptureOutcome::WaitFailed { error }) => {
             assessment.fail(
-                "backend_version_check_failed",
-                format!("failed while waiting for backend --version: {error}"),
+                labels.wait_kind,
+                format!(
+                    "failed while waiting for {}: {error}",
+                    labels.process_description
+                ),
             );
         }
         Err(error) => {
             assessment.fail("backend_log_open_failed", error);
         }
     }
+}
+
+fn assess_version_probe_outcome(
+    prepared: &PreparedConversion,
+    options: &ConvertOptions,
+    outcome: Result<ProcessCaptureOutcome, String>,
+    assessment: &mut ConversionAssessment,
+) {
+    assess_backend_outcome(
+        outcome,
+        BackendOutcomeLabels {
+            process_description: "backend --version",
+            timeout_kind: "backend_version_timeout",
+            spawn_kind: "backend_version_check_failed",
+            wait_kind: "backend_version_check_failed",
+        },
+        options.version_timeout_seconds,
+        assessment,
+        |status, assessment| {
+            if status.success() {
+                assess_successful_version_probe(prepared, options, assessment);
+            } else {
+                assess_failed_version_status(prepared, status, assessment);
+            }
+        },
+    );
 }
 
 fn assess_failed_version_status(
@@ -470,37 +502,18 @@ fn assess_conversion_outcome(
     outcome: Result<ProcessCaptureOutcome, String>,
     assessment: &mut ConversionAssessment,
 ) {
-    match outcome {
-        Ok(ProcessCaptureOutcome::Completed { status }) => {
-            assess_completed_conversion(prepared, status, assessment);
-        }
-        Ok(ProcessCaptureOutcome::Timeout { status }) => {
-            assess_probe_timeout(
-                assessment,
-                status,
-                "backend_conversion_timeout",
-                format!(
-                    "backend conversion exceeded the {} second timeout and was terminated",
-                    options.conversion_timeout_seconds
-                ),
-            );
-        }
-        Ok(ProcessCaptureOutcome::SpawnFailed { error }) => {
-            assessment.fail(
-                "backend_spawn_failed",
-                format!("failed to launch backend conversion process: {error}"),
-            );
-        }
-        Ok(ProcessCaptureOutcome::WaitFailed { error }) => {
-            assessment.fail(
-                "backend_wait_failed",
-                format!("failed while waiting for backend conversion process: {error}"),
-            );
-        }
-        Err(error) => {
-            assessment.fail("backend_log_open_failed", error);
-        }
-    }
+    assess_backend_outcome(
+        outcome,
+        BackendOutcomeLabels {
+            process_description: "backend conversion process",
+            timeout_kind: "backend_conversion_timeout",
+            spawn_kind: "backend_spawn_failed",
+            wait_kind: "backend_wait_failed",
+        },
+        options.conversion_timeout_seconds,
+        assessment,
+        |status, assessment| assess_completed_conversion(prepared, status, assessment),
+    );
 }
 
 fn assess_completed_conversion(
