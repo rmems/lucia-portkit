@@ -4,11 +4,14 @@ use crate::evidence::{
     artifact_entry_exists, artifact_stem, create_new_file, elapsed_millis, sha256_file,
     summarize_output, unix_seconds, write_new_file,
 };
+use process_wrap::std::{ChildWrapper, CommandWrap};
+#[cfg(windows)]
+use process_wrap::std::{JobObject, KillOnDrop};
 use serde::Serialize;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -332,41 +335,32 @@ fn run_capture(
     stdout_log: fs::File,
     stderr_log: fs::File,
 ) -> CaptureOutcome {
-    let containment = match ProcessContainment::new() {
-        Ok(containment) => containment,
-        Err(error) => return CaptureOutcome::LaunchFailed { error },
-    };
-    let mut child = match Command::new(program)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_log))
-        .stderr(Stdio::from(stderr_log))
-        .spawn()
-    {
+    let mut command = CommandWrap::with_new(program, |command| {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_log))
+            .stderr(Stdio::from(stderr_log));
+    });
+    #[cfg(windows)]
+    command.wrap(JobObject).wrap(KillOnDrop);
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return CaptureOutcome::LaunchFailed { error },
     };
-    if let Err(error) = containment.assign(&child) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return CaptureOutcome::LaunchFailed { error };
-    }
 
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                drop(containment);
-                return CaptureOutcome::Completed { status };
-            }
+            Ok(Some(status)) => return CaptureOutcome::Completed { status },
             Ok(None) => {}
             Err(error) => {
-                containment.terminate(&mut child);
+                terminate_process_tree(child.as_mut());
                 let _ = child.wait();
                 return CaptureOutcome::LaunchFailed { error };
             }
         }
         if started.elapsed() >= timeout {
-            containment.terminate(&mut child);
+            terminate_process_tree(child.as_mut());
             let status = child.wait().ok();
             return CaptureOutcome::Timeout { status };
         }
@@ -374,112 +368,8 @@ fn run_capture(
     }
 }
 
-struct ProcessContainment {
-    #[cfg(windows)]
-    job: process_job::JobObject,
-}
-
-impl ProcessContainment {
-    fn new() -> io::Result<Self> {
-        #[cfg(windows)]
-        {
-            Ok(Self {
-                job: process_job::JobObject::new_kill_on_close()?,
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(Self {})
-        }
-    }
-
-    fn assign(&self, child: &std::process::Child) -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            self.job.assign(child)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = child;
-            Ok(())
-        }
-    }
-
-    fn terminate(self, child: &mut std::process::Child) {
-        #[cfg(windows)]
-        {
-            let _ = child;
-            drop(self);
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = child.kill();
-        }
-    }
-}
-
-#[cfg(windows)]
-mod process_job {
-    use std::io;
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
-    use windows::core::PCWSTR;
-
-    pub struct JobObject(HANDLE);
-
-    impl JobObject {
-        pub fn new_kill_on_close() -> io::Result<Self> {
-            let handle = unsafe {
-                // Safety: null attributes and name request an unnamed job object with default security.
-                CreateJobObjectW(None, PCWSTR::null())
-            }
-            .map_err(|error| {
-                io::Error::other(format!("failed to create launch job object: {error}"))
-            })?;
-            let job = Self(handle);
-            let mut information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            unsafe {
-                // Safety: `information` is a valid extended-limit struct for the duration of the call.
-                SetInformationJobObject(
-                    job.0,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const information).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            }
-            .map_err(|error| {
-                io::Error::other(format!("failed to configure launch job object: {error}"))
-            })?;
-            Ok(job)
-        }
-
-        pub fn assign(&self, child: &std::process::Child) -> io::Result<()> {
-            unsafe {
-                // Safety: both handles are live kernel handles owned by this process.
-                AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle()))
-            }
-            .map_err(|error| {
-                io::Error::other(format!(
-                    "failed to assign artifact to launch job object: {error}"
-                ))
-            })
-        }
-    }
-
-    impl Drop for JobObject {
-        fn drop(&mut self) {
-            unsafe {
-                // Safety: this is the sole owned copy of the job handle.
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
+fn terminate_process_tree(child: &mut dyn ChildWrapper) {
+    let _ = child.start_kill();
 }
 
 fn prepare_artifact_path(artifact: &Path) -> Result<PathBuf, String> {
