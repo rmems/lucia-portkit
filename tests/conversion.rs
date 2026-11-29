@@ -574,22 +574,22 @@ fn assert_module_provenance(manifest: &Value) {
         .as_array()
         .expect("modules should be an array");
     assert_eq!(modules.len(), 1);
-    assert_eq!(modules[0]["source_directory"], "sce_module");
-    assert_eq!(
-        modules[0]["input"]["sha256"].as_str().map(str::len),
-        Some(64)
-    );
-    assert_eq!(modules[0]["input"]["size_bytes"], 2560);
-    assert_eq!(
-        modules[0]["output"]["sha256"].as_str().map(str::len),
-        Some(64)
-    );
-    assert!(
-        modules[0]["output"]["path"]
-            .as_str()
-            .expect("module output path")
-            .ends_with(r"app0\sce_module\lucia-module.prx.guest.prx")
-    );
+    assert_module_input(&modules[0]);
+    assert_module_output(&modules[0]);
+}
+
+fn assert_module_input(module: &Value) {
+    assert_eq!(module["source_directory"], "sce_module");
+    assert_eq!(module["input"]["sha256"].as_str().map(str::len), Some(64));
+    assert_eq!(module["input"]["size_bytes"], 2560);
+}
+
+fn assert_module_output(module: &Value) {
+    assert_eq!(module["output"]["sha256"].as_str().map(str::len), Some(64));
+    let path = module["output"]["path"]
+        .as_str()
+        .expect("module output path");
+    assert!(path.ends_with(r"app0\sce_module\lucia-module.prx.guest.prx"));
 }
 
 #[test]

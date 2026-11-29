@@ -98,46 +98,53 @@ fn write_module_outputs(
     args: &[std::ffi::OsString],
     output: &std::path::Path,
 ) -> std::io::Result<()> {
-    if env::var_os("LUCIA_STUB_OMIT_MODULE_OUTPUT").is_some() {
-        return Ok(());
-    }
-    if args.len() < 2 {
+    if env::var_os("LUCIA_STUB_OMIT_MODULE_OUTPUT").is_some() || args.len() < 2 {
         return Ok(());
     }
     let input = PathBuf::from(&args[args.len() - 2]);
-    let Some(input_directory) = input.parent() else {
-        return Ok(());
-    };
-    let Some(output_directory) = output.parent() else {
+    let (Some(input_directory), Some(output_directory)) = (input.parent(), output.parent()) else {
         return Ok(());
     };
     for directory_name in ["sce_module", "sce_modules", "prx"] {
-        let directory = input_directory.join(directory_name);
-        if !directory.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(directory)? {
-            let path = entry?.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("prx") {
-                continue;
-            }
-            let file_name = path
-                .file_name()
-                .expect("module path should have a file name")
-                .to_string_lossy();
-            let target = output_directory
-                .join("app0")
-                .join(directory_name)
-                .join(format!("{file_name}.guest.prx"));
-            fs::create_dir_all(target.parent().expect("module output should have a parent"))?;
-            fs::write(
-                target,
-                b"lucia stub converted module
-",
-            )?;
-        }
+        write_module_directory(input_directory, output_directory, directory_name)?;
     }
     Ok(())
+}
+
+fn write_module_directory(
+    input_directory: &std::path::Path,
+    output_directory: &std::path::Path,
+    directory_name: &str,
+) -> std::io::Result<()> {
+    let directory = input_directory.join(directory_name);
+    if !directory.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory)? {
+        write_module_output(&entry?, output_directory, directory_name)?;
+    }
+    Ok(())
+}
+
+fn write_module_output(
+    entry: &fs::DirEntry,
+    output_directory: &std::path::Path,
+    directory_name: &str,
+) -> std::io::Result<()> {
+    let path = entry.path();
+    if path.extension().and_then(|extension| extension.to_str()) != Some("prx") {
+        return Ok(());
+    }
+    let file_name = path
+        .file_name()
+        .expect("module path should have a file name")
+        .to_string_lossy();
+    let target = output_directory
+        .join("app0")
+        .join(directory_name)
+        .join(format!("{file_name}.guest.prx"));
+    fs::create_dir_all(target.parent().expect("module output should have a parent"))?;
+    fs::write(target, b"lucia stub converted module\n")
 }
 
 fn create_manifest_collision_if_requested(output: &std::path::Path) -> Option<i32> {
