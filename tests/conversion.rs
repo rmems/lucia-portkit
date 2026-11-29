@@ -197,7 +197,10 @@ fn stub_backend_produces_expected_artifact_and_versioned_manifest() {
     assert_eq!(manifest["timeouts"]["conversion_seconds"], 3600);
     assert_eq!(manifest["logs"]["capture"], "streamed");
     assert_eq!(manifest["logs"]["diagnostic_prefix_bytes"], 8192);
-    assert_eq!(manifest["publication"]["mode"], "atomic_rename_fail_closed");
+    assert_eq!(
+        manifest["publication"]["mode"],
+        "atomic_no_clobber_fail_closed"
+    );
     assert_eq!(manifest["command"]["uses_shell"], false);
     assert_eq!(manifest["command"]["args"][0], "--windows");
     assert_eq!(manifest["command"]["args"][1], "--skip-sce-module");

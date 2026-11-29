@@ -86,6 +86,7 @@ enum CaptureOutcome {
     Completed { status: ExitStatus },
     Timeout { status: Option<ExitStatus> },
     LaunchFailed { error: io::Error },
+    WaitFailed { error: io::Error },
 }
 
 pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
@@ -100,8 +101,8 @@ pub fn launch(options: &LaunchOptions) -> Result<LaunchOutcome, String> {
     }) {
         ProcessCaptureOutcome::Completed { status } => CaptureOutcome::Completed { status },
         ProcessCaptureOutcome::Timeout { status } => CaptureOutcome::Timeout { status },
-        ProcessCaptureOutcome::SpawnFailed { error }
-        | ProcessCaptureOutcome::WaitFailed { error } => CaptureOutcome::LaunchFailed { error },
+        ProcessCaptureOutcome::SpawnFailed { error } => CaptureOutcome::LaunchFailed { error },
+        ProcessCaptureOutcome::WaitFailed { error } => CaptureOutcome::WaitFailed { error },
     };
     let elapsed_ms = elapsed_millis(started.elapsed());
 
@@ -321,6 +322,17 @@ fn assess_capture(capture: CaptureOutcome, timeout_seconds: u64) -> LaunchAssess
             failure_kind: Some("spawn_failed".to_owned()),
             message: Some(format!(
                 "failed to launch artifact without elevation or a shell: {error}"
+            )),
+            exit_code: None,
+            timed_out: false,
+            success: false,
+            elapsed_ms: 0,
+        },
+        CaptureOutcome::WaitFailed { error } => LaunchAssessment {
+            outcome: "wait_failure",
+            failure_kind: Some("wait_failed".to_owned()),
+            message: Some(format!(
+                "artifact launched, but failed while waiting for it to exit: {error}"
             )),
             exit_code: None,
             timed_out: false,

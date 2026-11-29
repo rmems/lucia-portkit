@@ -270,27 +270,11 @@ fn parse_convert_argument(
     args: &mut impl Iterator<Item = OsString>,
     argument: &OsString,
 ) -> Result<ConvertArgument, String> {
-    if let Some(value) = option_value(args, argument, "--input")? {
-        return Ok(ConvertArgument::Input(value));
+    if let Some(parsed) = parse_convert_path_argument(args, argument)? {
+        return Ok(parsed);
     }
-    if let Some(value) = option_value(args, argument, "--work-dir")? {
-        return Ok(ConvertArgument::WorkDir(value));
-    }
-    if let Some(value) = option_value(args, argument, "--backend")? {
-        return Ok(ConvertArgument::Backend(value));
-    }
-    if let Some(value) = option_value(args, argument, "--backend-revision")? {
-        return Ok(ConvertArgument::BackendRevision(
-            value.to_string_lossy().into_owned(),
-        ));
-    }
-    if let Some(value) = option_value(args, argument, "--version-timeout-seconds")? {
-        return parse_timeout(&value, "--version-timeout-seconds")
-            .map(ConvertArgument::VersionTimeout);
-    }
-    if let Some(value) = option_value(args, argument, "--conversion-timeout-seconds")? {
-        return parse_timeout(&value, "--conversion-timeout-seconds")
-            .map(ConvertArgument::ConversionTimeout);
+    if let Some(parsed) = parse_convert_value_argument(args, argument)? {
+        return Ok(parsed);
     }
     if argument == "--stub-backend" {
         return Ok(ConvertArgument::StubBackend);
@@ -302,6 +286,42 @@ fn parse_convert_argument(
         "unexpected argument '{}'",
         argument.to_string_lossy()
     ))
+}
+
+fn parse_convert_path_argument(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+) -> Result<Option<ConvertArgument>, String> {
+    if let Some(value) = option_value(args, argument, "--input")? {
+        return Ok(Some(ConvertArgument::Input(value)));
+    }
+    if let Some(value) = option_value(args, argument, "--work-dir")? {
+        return Ok(Some(ConvertArgument::WorkDir(value)));
+    }
+    if let Some(value) = option_value(args, argument, "--backend")? {
+        return Ok(Some(ConvertArgument::Backend(value)));
+    }
+    Ok(None)
+}
+
+fn parse_convert_value_argument(
+    args: &mut impl Iterator<Item = OsString>,
+    argument: &OsString,
+) -> Result<Option<ConvertArgument>, String> {
+    if let Some(value) = option_value(args, argument, "--backend-revision")? {
+        return Ok(Some(ConvertArgument::BackendRevision(
+            value.to_string_lossy().into_owned(),
+        )));
+    }
+    if let Some(value) = option_value(args, argument, "--version-timeout-seconds")? {
+        return parse_timeout(&value, "--version-timeout-seconds")
+            .map(|timeout| Some(ConvertArgument::VersionTimeout(timeout)));
+    }
+    if let Some(value) = option_value(args, argument, "--conversion-timeout-seconds")? {
+        return parse_timeout(&value, "--conversion-timeout-seconds")
+            .map(|timeout| Some(ConvertArgument::ConversionTimeout(timeout)));
+    }
+    Ok(None)
 }
 
 fn build_convert_outcome(state: ConvertParseState) -> Result<ParseOutcome, String> {

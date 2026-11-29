@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_VERSION_TIMEOUT_SECONDS: u64 = 30;
@@ -323,7 +324,7 @@ fn probe_backend_revision(
 ) -> ConversionAssessment {
     let mut assessment = ConversionAssessment::default();
     let args = [OsString::from("--version")];
-    match run_backend_process(
+    let outcome = run_backend_process(
         &prepared.backend_path,
         &args,
         Duration::from_secs(options.version_timeout_seconds),
@@ -331,27 +332,28 @@ fn probe_backend_revision(
             stdout: &prepared.stdout_path,
             stderr: &prepared.stderr_path,
         },
-    ) {
+    );
+    assess_version_probe_outcome(prepared, options, outcome, &mut assessment);
+    assessment
+}
+
+fn assess_version_probe_outcome(
+    prepared: &PreparedConversion,
+    options: &ConvertOptions,
+    outcome: Result<ProcessCaptureOutcome, String>,
+    assessment: &mut ConversionAssessment,
+) {
+    match outcome {
         Ok(ProcessCaptureOutcome::Completed { status }) if status.success() => {
-            assess_successful_version_probe(prepared, options, &mut assessment);
+            assess_successful_version_probe(prepared, options, assessment);
         }
         Ok(ProcessCaptureOutcome::Completed { status }) => {
-            let stderr_prefix = read_log_prefix(&prepared.stderr_path).unwrap_or_default();
-            assessment.fail(
-                "backend_version_check_failed",
-                format!(
-                    "backend --version exited with code {}: {}",
-                    status
-                        .code()
-                        .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-                    summarize_output(&stderr_prefix, "no stderr output")
-                ),
-            );
+            assess_failed_version_status(prepared, status, assessment);
         }
         Ok(ProcessCaptureOutcome::Timeout { status }) => {
-            assessment.exit_code = status.and_then(|status| status.code());
-            assessment.timed_out = true;
-            assessment.fail(
+            assess_probe_timeout(
+                assessment,
+                status,
                 "backend_version_timeout",
                 format!(
                     "backend --version exceeded the {} second timeout and was terminated",
@@ -375,7 +377,35 @@ fn probe_backend_revision(
             assessment.fail("backend_log_open_failed", error);
         }
     }
-    assessment
+}
+
+fn assess_failed_version_status(
+    prepared: &PreparedConversion,
+    status: ExitStatus,
+    assessment: &mut ConversionAssessment,
+) {
+    let stderr_prefix = read_log_prefix(&prepared.stderr_path).unwrap_or_default();
+    assessment.fail(
+        "backend_version_check_failed",
+        format!(
+            "backend --version exited with code {}: {}",
+            status
+                .code()
+                .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
+            summarize_output(&stderr_prefix, "no stderr output")
+        ),
+    );
+}
+
+fn assess_probe_timeout(
+    assessment: &mut ConversionAssessment,
+    status: Option<ExitStatus>,
+    failure_kind: &str,
+    message: String,
+) {
+    assessment.exit_code = status.and_then(|status| status.code());
+    assessment.timed_out = true;
+    assessment.fail(failure_kind, message);
 }
 
 fn assess_successful_version_probe(
@@ -422,7 +452,7 @@ fn run_backend_conversion(
     options: &ConvertOptions,
     assessment: &mut ConversionAssessment,
 ) {
-    match run_backend_process(
+    let outcome = run_backend_process(
         &prepared.backend_path,
         &prepared.conversion_args,
         Duration::from_secs(options.conversion_timeout_seconds),
@@ -430,27 +460,24 @@ fn run_backend_conversion(
             stdout: &prepared.stdout_path,
             stderr: &prepared.stderr_path,
         },
-    ) {
+    );
+    assess_conversion_outcome(prepared, options, outcome, assessment);
+}
+
+fn assess_conversion_outcome(
+    prepared: &PreparedConversion,
+    options: &ConvertOptions,
+    outcome: Result<ProcessCaptureOutcome, String>,
+    assessment: &mut ConversionAssessment,
+) {
+    match outcome {
         Ok(ProcessCaptureOutcome::Completed { status }) => {
-            assessment.exit_code = status.code();
-            if !status.success() {
-                let stderr_prefix = read_log_prefix(&prepared.stderr_path).unwrap_or_default();
-                assessment.fail(
-                    "backend_exit_nonzero",
-                    format!(
-                        "backend exited with code {}: {}",
-                        assessment
-                            .exit_code
-                            .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-                        summarize_output(&stderr_prefix, "no stderr output")
-                    ),
-                );
-            }
+            assess_completed_conversion(prepared, status, assessment);
         }
         Ok(ProcessCaptureOutcome::Timeout { status }) => {
-            assessment.exit_code = status.and_then(|status| status.code());
-            assessment.timed_out = true;
-            assessment.fail(
+            assess_probe_timeout(
+                assessment,
+                status,
                 "backend_conversion_timeout",
                 format!(
                     "backend conversion exceeded the {} second timeout and was terminated",
@@ -474,6 +501,28 @@ fn run_backend_conversion(
             assessment.fail("backend_log_open_failed", error);
         }
     }
+}
+
+fn assess_completed_conversion(
+    prepared: &PreparedConversion,
+    status: ExitStatus,
+    assessment: &mut ConversionAssessment,
+) {
+    assessment.exit_code = status.code();
+    if status.success() {
+        return;
+    }
+    let stderr_prefix = read_log_prefix(&prepared.stderr_path).unwrap_or_default();
+    assessment.fail(
+        "backend_exit_nonzero",
+        format!(
+            "backend exited with code {}: {}",
+            assessment
+                .exit_code
+                .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
+            summarize_output(&stderr_prefix, "no stderr output")
+        ),
+    );
 }
 
 struct BackendLogPaths<'a> {
@@ -588,12 +637,23 @@ fn publish_output_artifact(
         assessment.fail("output_publish_failed", error);
         return;
     }
-    if let Err(error) = fs::rename(&prepared.partial_output_path, &prepared.output_path) {
+    if let Err(error) = fs::hard_link(&prepared.partial_output_path, &prepared.output_path) {
         assessment.fail(
             "output_publish_failed",
             format!(
-                "failed to publish converted artifact '{}' atomically: {error}",
+                "failed to publish converted artifact '{}' without replacing an existing artifact: {error}",
                 prepared.output_path.display()
+            ),
+        );
+        return;
+    }
+    if let Err(error) = fs::remove_file(&prepared.partial_output_path) {
+        let _ = fs::remove_file(&prepared.output_path);
+        assessment.fail(
+            "output_publish_failed",
+            format!(
+                "failed to remove temporary converted artifact '{}': {error}; final artifact was rolled back",
+                prepared.partial_output_path.display()
             ),
         );
         return;
@@ -658,7 +718,7 @@ fn build_conversion_manifest(
         },
         publication: PublicationProvenance {
             temporary_path: prepared.partial_output_path.to_string_lossy().into_owned(),
-            mode: "atomic_rename_fail_closed",
+            mode: "atomic_no_clobber_fail_closed",
         },
         result: ResultProvenance {
             status: if assessment.success {
