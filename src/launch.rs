@@ -300,7 +300,7 @@ fn run_capture(
             let status = child.wait().ok();
             return CaptureOutcome::Timeout { status };
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
