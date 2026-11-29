@@ -140,6 +140,9 @@ fn convert_prepared(
         assess_output_artifact(&partial_inspection, &mut assessment);
     }
     if assessment.failure_kind.is_none() {
+        assess_module_outputs(&prepared, &mut assessment);
+    }
+    if assessment.failure_kind.is_none() {
         publish_output_artifact(&prepared, &partial_inspection, &mut assessment);
     }
 
@@ -216,6 +219,9 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
     let backend_hash = sha256_file(&backend_path)
         .map_err(|error| format!("failed to hash backend executable: {error}"))?;
     let modules = discover_module_inputs(&validated.input_path, &validated.work_dir_path)?;
+    for module in &modules {
+        reject_existing_conversion_artifact(&module.output_path)?;
+    }
     create_conversion_lock(&paths.lock, &stem)?;
     verify_publication_support(&paths, &stem)?;
     create_conversion_logs(&paths)?;
@@ -254,67 +260,83 @@ fn discover_module_inputs(input: &Path, work_dir: &Path) -> Result<Vec<PreparedM
     let mut modules = Vec::new();
     for directory_name in ["sce_module", "sce_modules", "prx"] {
         let directory = input_directory.join(directory_name);
-        let Ok(metadata) = fs::symlink_metadata(&directory) else {
-            continue;
-        };
-        if !metadata.is_dir() {
+        if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
             continue;
         }
-        let mut entries = fs::read_dir(&directory)
-            .map_err(|error| {
-                format!(
-                    "failed to read module directory '{}': {error}",
-                    directory.display()
-                )
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| {
-                format!(
-                    "failed to read module directory '{}': {error}",
-                    directory.display()
-                )
-            })?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let file_type = entry.file_type().map_err(|error| {
-                format!(
-                    "failed to inspect module artifact '{}': {error}",
-                    entry.path().display()
-                )
-            })?;
-            if !file_type.is_file() {
-                continue;
-            }
-            let input_path = entry.path();
-            let input_hash = sha256_file(&input_path).map_err(|error| {
-                format!(
-                    "failed to hash module artifact '{}': {error}",
-                    input_path.display()
-                )
-            })?;
-            let input_size_bytes = entry
-                .metadata()
-                .map_err(|error| {
-                    format!(
-                        "failed to inspect module artifact '{}': {error}",
-                        input_path.display()
-                    )
-                })?
-                .len();
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            modules.push(PreparedModule {
-                output_path: work_dir
-                    .join("app0")
-                    .join(directory_name)
-                    .join(format!("{file_name}.guest.prx")),
-                input_path,
-                source_directory: directory_name.to_owned(),
-                input_hash,
-                input_size_bytes,
-            });
-        }
+        modules.extend(read_module_directory(&directory, directory_name, work_dir)?);
     }
     Ok(modules)
+}
+
+fn read_module_directory(
+    directory: &Path,
+    directory_name: &str,
+    work_dir: &Path,
+) -> Result<Vec<PreparedModule>, String> {
+    let mut entries = fs::read_dir(directory)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| {
+            format!(
+                "failed to read module directory '{}': {error}",
+                directory.display()
+            )
+        })?;
+    entries.sort_by_key(|entry| entry.file_name());
+    entries
+        .into_iter()
+        .filter_map(|entry| prepare_module_entry(entry, directory_name, work_dir).transpose())
+        .collect()
+}
+
+fn prepare_module_entry(
+    entry: fs::DirEntry,
+    directory_name: &str,
+    work_dir: &Path,
+) -> Result<Option<PreparedModule>, String> {
+    if !entry
+        .file_type()
+        .map_err(|error| {
+            format!(
+                "failed to inspect module artifact '{}': {error}",
+                entry.path().display()
+            )
+        })?
+        .is_file()
+        || entry
+            .path()
+            .extension()
+            .and_then(|extension| extension.to_str())
+            != Some("prx")
+    {
+        return Ok(None);
+    }
+    let input_path = entry.path();
+    let input_hash = sha256_file(&input_path).map_err(|error| {
+        format!(
+            "failed to hash module artifact '{}': {error}",
+            input_path.display()
+        )
+    })?;
+    let input_size_bytes = entry
+        .metadata()
+        .map_err(|error| {
+            format!(
+                "failed to inspect module artifact '{}': {error}",
+                input_path.display()
+            )
+        })?
+        .len();
+    let file_name = entry.file_name().to_string_lossy().into_owned();
+    Ok(Some(PreparedModule {
+        output_path: work_dir
+            .join("app0")
+            .join(directory_name)
+            .join(format!("{file_name}.guest.prx")),
+        input_path,
+        source_directory: directory_name.to_owned(),
+        input_hash,
+        input_size_bytes,
+    }))
 }
 
 fn conversion_paths(work_dir: &Path, stem: &str) -> ConversionPaths {
@@ -324,7 +346,7 @@ fn conversion_paths(work_dir: &Path, stem: &str) -> ConversionPaths {
         manifest: work_dir.join(format!("{stem}.conversion-manifest.json")),
         stdout: work_dir.join(format!("{stem}.conversion.stdout.txt")),
         stderr: work_dir.join(format!("{stem}.conversion.stderr.txt")),
-        lock: work_dir.join(format!("{stem}.conversion.lock")),
+        lock: work_dir.join(".conversion.lock"),
     }
 }
 
@@ -341,11 +363,11 @@ fn reject_existing_conversion_artifacts(paths: &ConversionPaths) -> Result<(), S
     Ok(())
 }
 
-fn create_conversion_lock(lock_path: &Path, stem: &str) -> Result<(), String> {
+fn create_conversion_lock(lock_path: &Path, _stem: &str) -> Result<(), String> {
     create_new_file(lock_path).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
             format!(
-                "another conversion for '{stem}' is already in progress or left stale lock '{}'; use a clean work directory or remove the stale lock after verifying it is not active",
+                "another conversion is already in progress or left a stale lock '{}'; use a clean work directory or remove the stale lock after verifying it is not active",
                 lock_path.display()
             )
         } else {
@@ -805,6 +827,48 @@ fn verify_conversion_inputs(prepared: &PreparedConversion, assessment: &mut Conv
             "backend_changed",
             "backend executable changed while conversion was running".to_owned(),
         );
+        return;
+    }
+    for module in &prepared.modules {
+        match sha256_file(&module.input_path) {
+            Ok(hash) if hash == module.input_hash => {}
+            Ok(_) => {
+                assessment.fail(
+                    "module_input_changed",
+                    format!(
+                        "module input '{}' changed while conversion was running",
+                        module.input_path.display()
+                    ),
+                );
+                return;
+            }
+            Err(error) => {
+                assessment.fail(
+                    "module_input_rehash_failed",
+                    format!(
+                        "failed to rehash module input '{}' after conversion: {error}",
+                        module.input_path.display()
+                    ),
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn assess_module_outputs(prepared: &PreparedConversion, assessment: &mut ConversionAssessment) {
+    for module in &prepared.modules {
+        let inspection = inspect_artifact(&module.output_path);
+        if inspection.provenance.sha256.is_none() {
+            assessment.fail(
+                "module_output_missing",
+                format!(
+                    "backend exited successfully but did not produce converted module '{}'",
+                    module.output_path.display()
+                ),
+            );
+            return;
+        }
     }
 }
 
@@ -894,19 +958,7 @@ fn build_conversion_manifest(
             sha256: Some(prepared.input_hash.clone()),
             size_bytes: Some(prepared.input_size_bytes),
         },
-        modules: prepared
-            .modules
-            .iter()
-            .map(|module| ModuleProvenance {
-                input: ArtifactProvenance {
-                    path: module.input_path.to_string_lossy().into_owned(),
-                    sha256: Some(module.input_hash.clone()),
-                    size_bytes: Some(module.input_size_bytes),
-                },
-                source_directory: module.source_directory.clone(),
-                output: inspect_artifact(&module.output_path).provenance,
-            })
-            .collect(),
+        modules: prepared.modules.iter().map(module_provenance).collect(),
         output: output_inspection.provenance,
         command: CommandProvenance {
             program: prepared.backend_path.to_string_lossy().into_owned(),
@@ -943,6 +995,18 @@ fn build_conversion_manifest(
             elapsed_ms: assessment.elapsed_ms,
             message: assessment.message.clone(),
         },
+    }
+}
+
+fn module_provenance(module: &PreparedModule) -> ModuleProvenance {
+    ModuleProvenance {
+        input: ArtifactProvenance {
+            path: module.input_path.to_string_lossy().into_owned(),
+            sha256: Some(module.input_hash.clone()),
+            size_bytes: Some(module.input_size_bytes),
+        },
+        source_directory: module.source_directory.clone(),
+        output: inspect_artifact(&module.output_path).provenance,
     }
 }
 

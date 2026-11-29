@@ -13,6 +13,19 @@ const SCE_PAD_PHDR_TYPE: u32 = 0x6fff_ff01;
 const IMPORT_SYMBOL: &str = "luciaModuleTest#A#B";
 const MODULE_FILE_NAME: &str = "lucia-module.prx";
 
+macro_rules! program_header {
+    ($kind:expr, $flags:expr, $offset:expr, $virtual_address:expr, $file_size:expr, $align:expr) => {
+        ProgramHeader {
+            kind: $kind,
+            flags: $flags,
+            offset: $offset,
+            virtual_address: $virtual_address,
+            file_size: $file_size,
+            align: $align,
+        }
+    };
+}
+
 fn main() {
     process::exit(run());
 }
@@ -58,12 +71,12 @@ fn standalone_fixture_bytes() -> Vec<u8> {
     put_program_header(
         &mut image,
         0,
-        ProgramHeader::new(1, 5, 0x4000, 0x5000, 0x1000, 0x4000),
+        program_header!(1, 5, 0x4000, 0x5000, 0x1000, 0x4000),
     );
     put_program_header(
         &mut image,
         1,
-        ProgramHeader::new(2, 6, 0x4600, 0x5600, 0x80, 8),
+        program_header!(2, 6, 0x4600, 0x5600, 0x80, 8),
     );
     put_sce_padding(&mut image, 2, 6);
     image[0x4000..0x4003].copy_from_slice(&[0x31, 0xc0, 0xc3]);
@@ -91,7 +104,7 @@ fn multi_module_root_bytes() -> Vec<u8> {
     put_program_header(
         &mut image,
         0,
-        ProgramHeader::new(1, 7, 0x4000, 0x4000, 0x1000, 0x4000),
+        program_header!(1, 7, 0x4000, 0x4000, 0x1000, 0x4000),
     );
     let dynamic_entries = [
         (5, 0x4800),
@@ -109,7 +122,7 @@ fn multi_module_root_bytes() -> Vec<u8> {
     put_program_header(
         &mut image,
         1,
-        ProgramHeader::new(2, 6, 0x4600, 0x4600, (dynamic_entries.len() * 16) as u64, 8),
+        program_header!(2, 6, 0x4600, 0x4600, (dynamic_entries.len() * 16) as u64, 8),
     );
     put_sce_padding(&mut image, 2, 6);
 
@@ -120,7 +133,17 @@ fn multi_module_root_bytes() -> Vec<u8> {
     put_dynamic_entries(&mut image, 0x4600, &dynamic_entries);
     image[0x4800..0x4800 + strings.len()].copy_from_slice(&strings);
     put_hash_table(&mut image, 0x4840);
-    put_symbol(&mut image, 0x4880 + 24, symbol_offset, 0x12, 0, 0, 0);
+    put_symbol(
+        &mut image,
+        0x4880 + 24,
+        Symbol {
+            name: symbol_offset as u32,
+            info: 0x12,
+            section: 0,
+            value: 0,
+            size: 0,
+        },
+    );
     put_rela(&mut image, 0x4900, 0x4a20, (1_u64 << 32) | 6);
     image
 }
@@ -132,12 +155,12 @@ fn synthetic_module_bytes() -> Vec<u8> {
     put_program_header(
         &mut image,
         0,
-        ProgramHeader::new(1, 5, 0x400, 0x1000, 0x100, 0x100),
+        program_header!(1, 5, 0x400, 0x1000, 0x100, 0x100),
     );
     put_program_header(
         &mut image,
         1,
-        ProgramHeader::new(1, 6, 0x600, 0x2000, 0x400, 0x100),
+        program_header!(1, 6, 0x600, 0x2000, 0x400, 0x100),
     );
     let dynamic_entries = [
         (5, 0x2200),
@@ -154,7 +177,7 @@ fn synthetic_module_bytes() -> Vec<u8> {
     put_program_header(
         &mut image,
         2,
-        ProgramHeader::new(2, 6, 0x600, 0x2000, (dynamic_entries.len() * 16) as u64, 8),
+        program_header!(2, 6, 0x600, 0x2000, (dynamic_entries.len() * 16) as u64, 8),
     );
 
     // mov eax, 42; ret. The root calls this through its import relocation.
@@ -162,7 +185,17 @@ fn synthetic_module_bytes() -> Vec<u8> {
     put_dynamic_entries(&mut image, 0x600, &dynamic_entries);
     image[0x800..0x800 + strings.len()].copy_from_slice(&strings);
     put_hash_table(&mut image, 0x840);
-    put_symbol(&mut image, 0x880 + 24, symbol_offset, 0x12, 1, 0x1000, 6);
+    put_symbol(
+        &mut image,
+        0x880 + 24,
+        Symbol {
+            name: symbol_offset as u32,
+            info: 0x12,
+            section: 1,
+            value: 0x1000,
+            size: 6,
+        },
+    );
     image
 }
 
@@ -183,21 +216,21 @@ fn put_hash_table(image: &mut [u8], offset: usize) {
     }
 }
 
-fn put_symbol(
-    image: &mut [u8],
-    offset: usize,
-    name: u64,
+struct Symbol {
+    name: u32,
     info: u8,
     section: u16,
     value: u64,
     size: u64,
-) {
-    put_u32(image, offset, name as u32);
-    image[offset + 4] = info;
+}
+
+fn put_symbol(image: &mut [u8], offset: usize, symbol: Symbol) {
+    put_u32(image, offset, symbol.name);
+    image[offset + 4] = symbol.info;
     image[offset + 5] = 0;
-    put_u16(image, offset + 6, section);
-    put_u64(image, offset + 8, value);
-    put_u64(image, offset + 16, size);
+    put_u16(image, offset + 6, symbol.section);
+    put_u64(image, offset + 8, symbol.value);
+    put_u64(image, offset + 16, symbol.size);
 }
 
 fn put_rela(image: &mut [u8], offset: usize, target: u64, info: u64) {
@@ -224,7 +257,7 @@ fn put_sce_padding(image: &mut [u8], start: usize, end: usize) {
         put_program_header(
             image,
             index,
-            ProgramHeader::new(SCE_PAD_PHDR_TYPE, 0, 0, 0, 0, 1),
+            program_header!(SCE_PAD_PHDR_TYPE, 0, 0, 0, 0, 1),
         );
     }
 }
@@ -243,26 +276,6 @@ struct ProgramHeader {
     virtual_address: u64,
     file_size: u64,
     align: u64,
-}
-
-impl ProgramHeader {
-    fn new(
-        kind: u32,
-        flags: u32,
-        offset: u64,
-        virtual_address: u64,
-        file_size: u64,
-        align: u64,
-    ) -> Self {
-        Self {
-            kind,
-            flags,
-            offset,
-            virtual_address,
-            file_size,
-            align,
-        }
-    }
 }
 
 fn put_program_header(image: &mut [u8], index: usize, header: ProgramHeader) {

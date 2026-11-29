@@ -35,7 +35,7 @@ fn stdout_path(work_dir: &Path) -> PathBuf {
 }
 
 fn lock_path(work_dir: &Path) -> PathBuf {
-    work_dir.join("fixture input.conversion.lock")
+    work_dir.join(".conversion.lock")
 }
 
 fn partial_output_path(work_dir: &Path) -> PathBuf {
@@ -539,61 +539,83 @@ fn manifest_write_failure_rolls_back_published_output() {
     assert!(!lock_path(&work_dir).exists());
 }
 
-#[test]
-fn module_layout_omits_skip_flag_and_records_module_provenance() {
-    let test_dir = TestDir::new("conversion", "multi module");
+fn copy_multi_module_fixture(test_dir: &TestDir) -> PathBuf {
     let input_root = test_dir.path().join("input-tree");
     let module_dir = input_root.join("sce_module");
     fs::create_dir_all(&module_dir).expect("module directory should exist");
-    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("multi-module");
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multi-module");
     let input = input_root.join("lucia-module-root.elf");
     fs::copy(fixture_root.join("lucia-module-root.elf"), &input).expect("root fixture should copy");
     fs::copy(
-        fixture_root.join("sce_module").join("lucia-module.prx"),
+        fixture_root.join("sce_module/lucia-module.prx"),
         module_dir.join("lucia-module.prx"),
     )
     .expect("module fixture should copy");
-    let work_dir = work_dir(&test_dir);
+    input
+}
 
-    let output = run_convert(&input, &work_dir, &[]);
-
-    assert!(
-        output.status.success(),
-        "expected success; stderr: {}",
-        stderr_text(&output)
-    );
-    let manifest: Value = serde_json::from_str(
+fn module_manifest(work_dir: &Path) -> Value {
+    serde_json::from_str(
         &fs::read_to_string(work_dir.join("lucia-module-root.conversion-manifest.json"))
             .expect("manifest should be readable"),
     )
-    .expect("manifest should be valid JSON");
+    .expect("manifest should be valid JSON")
+}
+
+fn assert_module_command(manifest: &Value) {
     let args = manifest["command"]["args"]
         .as_array()
         .expect("command args should be an array");
-    assert!(
-        !args.iter().any(|argument| argument == "--skip-sce-module"),
-        "module conversion must not skip SCE modules: {args:?}"
-    );
+    assert!(!args.iter().any(|argument| argument == "--skip-sce-module"));
+}
+
+fn assert_module_provenance(manifest: &Value) {
     let modules = manifest["modules"]
         .as_array()
         .expect("modules should be an array");
     assert_eq!(modules.len(), 1);
     assert_eq!(modules[0]["source_directory"], "sce_module");
     assert_eq!(
-        modules[0]["input"]["sha256"]
-            .as_str()
-            .expect("module input hash should exist")
-            .len(),
-        64
+        modules[0]["input"]["sha256"].as_str().map(str::len),
+        Some(64)
     );
     assert_eq!(modules[0]["input"]["size_bytes"], 2560);
+    assert_eq!(
+        modules[0]["output"]["sha256"].as_str().map(str::len),
+        Some(64)
+    );
     assert!(
         modules[0]["output"]["path"]
             .as_str()
-            .expect("module output path should be recorded")
+            .expect("module output path")
             .ends_with(r"app0\sce_module\lucia-module.prx.guest.prx")
     );
+}
+
+#[test]
+fn module_layout_omits_skip_flag_and_records_module_provenance() {
+    let test_dir = TestDir::new("conversion", "multi module");
+    let input = copy_multi_module_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let output = run_convert(&input, &work_dir, &[]);
+    assert!(
+        output.status.success(),
+        "expected success; stderr: {}",
+        stderr_text(&output)
+    );
+    let manifest = module_manifest(&work_dir);
+    assert_module_command(&manifest);
+    assert_module_provenance(&manifest);
+}
+
+#[test]
+fn missing_module_output_fails_conversion_with_evidence() {
+    let test_dir = TestDir::new("conversion", "missing module output");
+    let input = copy_multi_module_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_OMIT_MODULE_OUTPUT", "1")]);
+    assert_failed_process(&output, "did not produce converted module");
+    let manifest = module_manifest(&work_dir);
+    assert_eq!(manifest["result"]["failure_kind"], "module_output_missing");
+    assert!(!work_dir.join("lucia-module-root.converted.exe").exists());
 }

@@ -370,22 +370,6 @@ fn parse_launch_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseO
         }
     }
 
-    build_launch_outcome(
-        artifact,
-        work_dir,
-        timeout_seconds,
-        expected_stdout,
-        expected_exit_code,
-    )
-}
-
-fn build_launch_outcome(
-    artifact: Option<PathBuf>,
-    work_dir: Option<PathBuf>,
-    timeout_seconds: u64,
-    expected_stdout: Option<String>,
-    expected_exit_code: i32,
-) -> Result<ParseOutcome, String> {
     let artifact = artifact.ok_or_else(|| "missing required --artifact <EXE>".to_owned())?;
     let work_dir = work_dir.ok_or_else(|| "missing required --work-dir <DIR>".to_owned())?;
     Ok(ParseOutcome::Launch(LaunchOptions {

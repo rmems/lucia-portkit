@@ -358,7 +358,14 @@ fn apply_log_assessment(
         assessment.failure_kind = Some("log_read_failed".to_owned());
         assessment.message = Some(error);
     } else if assessment.exit_code != Some(options.expected_exit_code) {
-        assessment.failure_kind = Some("exit_nonzero".to_owned());
+        assessment.failure_kind = Some(
+            if options.expected_exit_code == 0 {
+                "exit_nonzero"
+            } else {
+                "exit_code_mismatch"
+            }
+            .to_owned(),
+        );
         assessment.message = Some(format!(
             "artifact exited with code {} instead of expected code {}: {}",
             assessment
