@@ -619,3 +619,92 @@ fn missing_module_output_fails_conversion_with_evidence() {
     assert_eq!(manifest["result"]["failure_kind"], "module_output_missing");
     assert!(!work_dir.join("lucia-module-root.converted.exe").exists());
 }
+
+#[test]
+fn elf_module_without_prx_extension_is_discovered() {
+    let test_dir = TestDir::new("conversion", "extended module name");
+    let input = copy_multi_module_fixture(&test_dir);
+    let module_dir = input
+        .parent()
+        .expect("input should have a parent")
+        .join("sce_module");
+    fs::rename(
+        module_dir.join("lucia-module.prx"),
+        module_dir.join("lucia-module.sprx"),
+    )
+    .expect("module should rename");
+    let work_dir = work_dir(&test_dir);
+    let output = run_convert(&input, &work_dir, &[]);
+    assert!(
+        output.status.success(),
+        "expected success; stderr: {}",
+        stderr_text(&output)
+    );
+    let manifest = module_manifest(&work_dir);
+    let module = &manifest["modules"][0];
+    assert!(
+        module["input"]["path"]
+            .as_str()
+            .expect("module input path")
+            .ends_with("lucia-module.sprx")
+    );
+    assert!(
+        module["output"]["path"]
+            .as_str()
+            .expect("module output path")
+            .ends_with(r"app0\sce_module\lucia-module.sprx.guest.prx")
+    );
+}
+
+#[test]
+fn backup_copy_is_recorded_without_requiring_output() {
+    let test_dir = TestDir::new("conversion", "backup module copy");
+    let input = copy_multi_module_fixture(&test_dir);
+    let module_dir = input
+        .parent()
+        .expect("input should have a parent")
+        .join("sce_module");
+    fs::copy(
+        module_dir.join("lucia-module.prx"),
+        module_dir.join("lucia-module.prx.esbak"),
+    )
+    .expect("backup module should copy");
+    let work_dir = work_dir(&test_dir);
+    let output = run_convert(&input, &work_dir, &[]);
+    assert!(
+        output.status.success(),
+        "expected success; stderr: {}",
+        stderr_text(&output)
+    );
+    let manifest = module_manifest(&work_dir);
+    let modules = manifest["modules"].as_array().expect("modules array");
+    assert_eq!(modules.len(), 2);
+    let backup = modules
+        .iter()
+        .find(|module| {
+            module["input"]["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(".esbak"))
+        })
+        .expect("backup module provenance");
+    assert!(backup["output"]["sha256"].is_null());
+}
+
+#[test]
+fn failed_conversion_rolls_back_generated_module_outputs() {
+    let test_dir = TestDir::new("conversion", "module rollback");
+    let input = copy_multi_module_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let output = run_convert(
+        &input,
+        &work_dir,
+        &[("LUCIA_STUB_CREATE_MANIFEST_COLLISION", "1")],
+    );
+    assert_failed_process(&output, "failed to write conversion manifest");
+    let module_output = work_dir
+        .join("app0")
+        .join("sce_module")
+        .join("lucia-module.prx.guest.prx");
+    assert!(!module_output.exists());
+    assert!(!work_dir.join("lucia-module-root.converted.exe").exists());
+}

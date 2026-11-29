@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::env;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process;
 use std::thread;
@@ -132,19 +132,32 @@ fn write_module_output(
     directory_name: &str,
 ) -> std::io::Result<()> {
     let path = entry.path();
-    if path.extension().and_then(|extension| extension.to_str()) != Some("prx") {
-        return Ok(());
-    }
     let file_name = path
         .file_name()
         .expect("module path should have a file name")
         .to_string_lossy();
+    if file_name.ends_with(".guest.prx")
+        || file_name.ends_with(".esbak")
+        || file_name.ends_with(".prxbak")
+        || !is_elf_file(&path)?
+    {
+        return Ok(());
+    }
     let target = output_directory
         .join("app0")
         .join(directory_name)
         .join(format!("{file_name}.guest.prx"));
     fs::create_dir_all(target.parent().expect("module output should have a parent"))?;
     fs::write(target, b"lucia stub converted module\n")
+}
+
+fn is_elf_file(path: &std::path::Path) -> std::io::Result<bool> {
+    let mut magic = [0_u8; 4];
+    match File::open(path)?.read_exact(&mut magic) {
+        Ok(()) => Ok(magic == *b"ELF"),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn create_manifest_collision_if_requested(output: &std::path::Path) -> Option<i32> {
