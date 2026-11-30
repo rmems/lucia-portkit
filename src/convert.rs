@@ -138,15 +138,7 @@ fn convert_prepared(
     }
 
     let partial_inspection = inspect_artifact(&prepared.partial_output_path);
-    if assessment.failure_kind.is_none() {
-        assess_output_artifact(&partial_inspection, &mut assessment);
-    }
-    if assessment.failure_kind.is_none() {
-        assess_module_outputs(&prepared, &mut assessment);
-    }
-    if assessment.failure_kind.is_none() {
-        publish_output_artifact(&prepared, &partial_inspection, &mut assessment);
-    }
+    assess_conversion_artifacts(&prepared, &partial_inspection, &mut assessment);
 
     let output_inspection = inspect_artifact(&prepared.output_path);
     assessment.elapsed_ms = elapsed_millis(started.elapsed());
@@ -170,6 +162,22 @@ fn convert_prepared(
         report_cleanup_failure(&mut result, &cleanup_error);
     }
     result
+}
+
+fn assess_conversion_artifacts(
+    prepared: &PreparedConversion,
+    partial_inspection: &ArtifactInspection,
+    assessment: &mut ConversionAssessment,
+) {
+    if assessment.failure_kind.is_none() {
+        assess_output_artifact(partial_inspection, assessment);
+    }
+    if assessment.failure_kind.is_none() {
+        assess_module_outputs(prepared, assessment);
+    }
+    if assessment.failure_kind.is_none() {
+        publish_output_artifact(prepared, partial_inspection, assessment);
+    }
 }
 
 fn cleanup_conversion_artifacts(
