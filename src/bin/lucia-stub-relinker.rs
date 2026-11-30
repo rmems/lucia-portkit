@@ -154,13 +154,17 @@ fn write_module_output(
 }
 
 fn should_skip_module_file(file_name: &str, path: &std::path::Path) -> std::io::Result<bool> {
-    if file_name.ends_with(".guest.prx")
-        || (file_name.ends_with(".esbak") || file_name.ends_with(".prxbak"))
-            && env::var_os("LUCIA_STUB_CONVERT_BACKUP_MODULES").is_none()
-    {
+    if file_name.ends_with(".guest.prx") || skips_backup_module(file_name) {
         return Ok(true);
     }
     is_elf_file(path).map(|is_elf| !is_elf)
+}
+
+fn skips_backup_module(file_name: &str) -> bool {
+    if env::var_os("LUCIA_STUB_CONVERT_BACKUP_MODULES").is_some() {
+        return false;
+    }
+    file_name.ends_with(".esbak") || file_name.ends_with(".prxbak")
 }
 
 fn is_elf_file(path: &std::path::Path) -> std::io::Result<bool> {

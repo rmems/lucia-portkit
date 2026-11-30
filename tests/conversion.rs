@@ -573,6 +573,31 @@ fn copy_multi_module_fixture(test_dir: &TestDir) -> PathBuf {
     input
 }
 
+fn multi_module_dir(input: &Path) -> PathBuf {
+    input
+        .parent()
+        .expect("input should have a parent")
+        .join("sce_module")
+}
+
+fn copy_backup_module(module_dir: &Path) {
+    fs::copy(
+        module_dir.join("lucia-module.prx"),
+        module_dir.join("lucia-module.prx.esbak"),
+    )
+    .expect("backup module should copy");
+}
+
+fn successful_module_manifest(input: &Path, work_dir: &Path, envs: &[(&str, &str)]) -> Value {
+    let output = run_convert(input, work_dir, envs);
+    assert!(
+        output.status.success(),
+        "expected success; stderr: {}",
+        stderr_text(&output)
+    );
+    module_manifest(work_dir)
+}
+
 fn module_manifest(work_dir: &Path) -> Value {
     serde_json::from_str(
         &fs::read_to_string(work_dir.join("lucia-module-root.conversion-manifest.json"))
@@ -616,13 +641,7 @@ fn module_layout_omits_skip_flag_and_records_module_provenance() {
     let test_dir = TestDir::new("conversion", "multi module");
     let input = copy_multi_module_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
-    let output = run_convert(&input, &work_dir, &[]);
-    assert!(
-        output.status.success(),
-        "expected success; stderr: {}",
-        stderr_text(&output)
-    );
-    let manifest = module_manifest(&work_dir);
+    let manifest = successful_module_manifest(&input, &work_dir, &[]);
     assert_module_command(&manifest);
     assert_module_provenance(&manifest);
 }
@@ -643,23 +662,14 @@ fn missing_module_output_fails_conversion_with_evidence() {
 fn elf_module_without_prx_extension_is_discovered() {
     let test_dir = TestDir::new("conversion", "extended module name");
     let input = copy_multi_module_fixture(&test_dir);
-    let module_dir = input
-        .parent()
-        .expect("input should have a parent")
-        .join("sce_module");
+    let module_dir = multi_module_dir(&input);
     fs::rename(
         module_dir.join("lucia-module.prx"),
         module_dir.join("lucia-module.sprx"),
     )
     .expect("module should rename");
     let work_dir = work_dir(&test_dir);
-    let output = run_convert(&input, &work_dir, &[]);
-    assert!(
-        output.status.success(),
-        "expected success; stderr: {}",
-        stderr_text(&output)
-    );
-    let manifest = module_manifest(&work_dir);
+    let manifest = successful_module_manifest(&input, &work_dir, &[]);
     let module = &manifest["modules"][0];
     assert!(
         module["input"]["path"]
@@ -679,23 +689,10 @@ fn elf_module_without_prx_extension_is_discovered() {
 fn backup_copy_is_recorded_without_requiring_output() {
     let test_dir = TestDir::new("conversion", "backup module copy");
     let input = copy_multi_module_fixture(&test_dir);
-    let module_dir = input
-        .parent()
-        .expect("input should have a parent")
-        .join("sce_module");
-    fs::copy(
-        module_dir.join("lucia-module.prx"),
-        module_dir.join("lucia-module.prx.esbak"),
-    )
-    .expect("backup module should copy");
+    let module_dir = multi_module_dir(&input);
+    copy_backup_module(&module_dir);
     let work_dir = work_dir(&test_dir);
-    let output = run_convert(&input, &work_dir, &[]);
-    assert!(
-        output.status.success(),
-        "expected success; stderr: {}",
-        stderr_text(&output)
-    );
-    let manifest = module_manifest(&work_dir);
+    let manifest = successful_module_manifest(&input, &work_dir, &[]);
     assert_backup_module_without_output(&manifest);
 }
 
@@ -718,32 +715,25 @@ fn failed_conversion_rolls_back_generated_module_outputs() {
     assert!(!work_dir.join("lucia-module-root.converted.exe").exists());
 }
 
-fn assert_backup_module_without_output(manifest: &Value) {
+fn backup_module(manifest: &Value) -> &Value {
     let modules = manifest["modules"].as_array().expect("modules array");
     assert_eq!(modules.len(), 2);
-    let backup = modules
+    modules
         .iter()
         .find(|module| {
             module["input"]["path"]
                 .as_str()
                 .is_some_and(|path| path.ends_with(".esbak"))
         })
-        .expect("backup module provenance");
-    assert!(backup["output"]["sha256"].is_null());
+        .expect("backup module provenance")
+}
+
+fn assert_backup_module_without_output(manifest: &Value) {
+    assert!(backup_module(manifest)["output"]["sha256"].is_null());
 }
 
 fn assert_backup_module_with_output(manifest: &Value) {
-    let modules = manifest["modules"].as_array().expect("modules array");
-    assert_eq!(modules.len(), 2);
-    let backup = modules
-        .iter()
-        .find(|module| {
-            module["input"]["path"]
-                .as_str()
-                .is_some_and(|path| path.ends_with(".esbak"))
-        })
-        .expect("backup module provenance");
-    assert!(backup["output"]["sha256"].is_string());
+    assert!(backup_module(manifest)["output"]["sha256"].is_string());
 }
 
 fn write_module_without_soname(source: &Path, target: &Path) {
@@ -765,26 +755,16 @@ fn write_module_without_soname(source: &Path, target: &Path) {
 fn backup_copy_without_soname_requires_output() {
     let test_dir = TestDir::new("conversion", "sonameless backup module");
     let input = copy_multi_module_fixture(&test_dir);
-    let module_dir = input
-        .parent()
-        .expect("input should have a parent")
-        .join("sce_module");
+    let module_dir = multi_module_dir(&input);
     let module = module_dir.join("lucia-module.prx");
     write_module_without_soname(&module, &module);
-    fs::copy(&module, module_dir.join("lucia-module.prx.esbak"))
-        .expect("backup module should copy");
+    copy_backup_module(&module_dir);
     let work_dir = work_dir(&test_dir);
-    let output = run_convert(
+    let manifest = successful_module_manifest(
         &input,
         &work_dir,
         &[("LUCIA_STUB_CONVERT_BACKUP_MODULES", "1")],
     );
-    assert!(
-        output.status.success(),
-        "expected success; stderr: {}",
-        stderr_text(&output)
-    );
-    let manifest = module_manifest(&work_dir);
     assert_backup_module_with_output(&manifest);
 }
 
@@ -792,10 +772,7 @@ fn backup_copy_without_soname_requires_output() {
 fn transient_module_added_and_removed_during_conversion_fails_closed() {
     let test_dir = TestDir::new("conversion", "transient module during conversion");
     let input = copy_multi_module_fixture(&test_dir);
-    let module_dir = input
-        .parent()
-        .expect("input should have a parent")
-        .join("sce_module");
+    let module_dir = multi_module_dir(&input);
     let source = module_dir.join("lucia-module.prx");
     let target = module_dir.join("transient-module.prx");
     let work_dir = work_dir(&test_dir);
@@ -834,10 +811,7 @@ fn transient_module_added_and_removed_during_conversion_fails_closed() {
 fn module_added_during_conversion_fails_closed() {
     let test_dir = TestDir::new("conversion", "module added during conversion");
     let input = copy_multi_module_fixture(&test_dir);
-    let module_dir = input
-        .parent()
-        .expect("input should have a parent")
-        .join("sce_module");
+    let module_dir = multi_module_dir(&input);
     let source = module_dir.join("lucia-module.prx");
     let target = module_dir.join("late-module.prx");
     let work_dir = work_dir(&test_dir);
