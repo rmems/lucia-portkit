@@ -2,6 +2,7 @@
 
 use crate::elf::{ElfModuleIdentity, elf_module_identity, is_elf_file};
 use crate::evidence::sha256_file;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ pub(crate) struct PreparedModule {
 
 struct ModuleCandidate {
     input_path: PathBuf,
-    file_name: String,
+    file_name: OsString,
     input_hash: String,
     input_size_bytes: u64,
     identity: ElfModuleIdentity,
@@ -109,8 +110,11 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
         return Ok(None);
     }
     let input_path = entry.path();
-    let file_name = entry.file_name().to_string_lossy().into_owned();
-    if file_name.ends_with(".guest.prx")
+    let file_name = entry.file_name();
+    if file_name
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(b".guest.prx")
         || !is_elf_file(&input_path).map_err(|error| {
             format!(
                 "failed to read module artifact '{}': {error}",
@@ -147,7 +151,11 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
 fn is_backup_copy(candidate: &ModuleCandidate, candidates: &[ModuleCandidate]) -> bool {
     candidates.iter().any(|other| {
         other.file_name != candidate.file_name
-            && candidate.file_name.starts_with(&other.file_name)
+            && candidate
+                .file_name
+                .as_os_str()
+                .as_encoded_bytes()
+                .starts_with(other.file_name.as_os_str().as_encoded_bytes())
             && same_module_identity(&candidate.identity, &other.identity)
     })
 }
@@ -166,16 +174,22 @@ fn prepare_module(
     output_required: bool,
 ) -> PreparedModule {
     PreparedModule {
-        output_path: work_dir
-            .join("app0")
-            .join(directory_name)
-            .join(format!("{}.guest.prx", candidate.file_name)),
+        output_path: module_output_path(work_dir, directory_name, &candidate.file_name),
         input_path: candidate.input_path.clone(),
         source_directory: directory_name.to_owned(),
         input_hash: candidate.input_hash.clone(),
         input_size_bytes: candidate.input_size_bytes,
         output_required,
     }
+}
+
+fn module_output_path(work_dir: &Path, directory_name: &str, file_name: &OsString) -> PathBuf {
+    let mut output_file_name = file_name.clone();
+    output_file_name.push(".guest.prx");
+    work_dir
+        .join("app0")
+        .join(directory_name)
+        .join(output_file_name)
 }
 
 pub(crate) fn module_output_files(work_dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -226,6 +240,10 @@ fn module_output_file(entry: &fs::DirEntry) -> Result<Option<PathBuf>, String> {
             )
         })?
         .is_file();
-    let is_output = entry.file_name().to_string_lossy().ends_with(".guest.prx");
+    let is_output = entry
+        .file_name()
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(b".guest.prx");
     Ok((is_file && is_output).then_some(path))
 }
