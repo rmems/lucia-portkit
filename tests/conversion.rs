@@ -135,6 +135,23 @@ fn manifest_json(work_dir: &Path) -> Value {
     .expect("manifest should be valid JSON")
 }
 
+fn copy_module_after_lock(
+    source: PathBuf,
+    target: PathBuf,
+    lock: PathBuf,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        for _ in 0..200 {
+            if lock.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock.exists(), "conversion lock should be created");
+        fs::copy(source, target).expect("late module should copy");
+    })
+}
+
 fn assert_failed_process(output: &Output, expected_stderr: &str) {
     assert!(!output.status.success());
     assert!(
@@ -761,6 +778,48 @@ fn backup_copy_without_soname_uses_module_names() {
 }
 
 #[test]
+fn transient_module_added_and_removed_during_conversion_fails_closed() {
+    let test_dir = TestDir::new("conversion", "transient module during conversion");
+    let input = copy_multi_module_fixture(&test_dir);
+    let module_dir = input
+        .parent()
+        .expect("input should have a parent")
+        .join("sce_module");
+    let source = module_dir.join("lucia-module.prx");
+    let target = module_dir.join("transient-module.prx");
+    let work_dir = work_dir(&test_dir);
+    let lock = lock_path(&work_dir);
+    let copier = copy_module_after_lock(source, target, lock);
+    let output = run_convert(
+        &input,
+        &work_dir,
+        &[
+            ("LUCIA_STUB_SLEEP_MS", "500"),
+            (
+                "LUCIA_STUB_DELETE_SCE_MODULE_AFTER_OUTPUT",
+                "transient-module.prx",
+            ),
+        ],
+    );
+    copier
+        .join()
+        .expect("transient module copier should finish");
+    assert_failed_process(&output, "backend produced converted module");
+    let manifest = module_manifest(&work_dir);
+    assert_eq!(
+        manifest["result"]["failure_kind"],
+        "unexpected_module_output"
+    );
+    assert!(
+        !work_dir
+            .join("app0")
+            .join("sce_module")
+            .join("transient-module.prx.guest.prx")
+            .exists()
+    );
+}
+
+#[test]
 fn module_added_during_conversion_fails_closed() {
     let test_dir = TestDir::new("conversion", "module added during conversion");
     let input = copy_multi_module_fixture(&test_dir);
@@ -772,16 +831,7 @@ fn module_added_during_conversion_fails_closed() {
     let target = module_dir.join("late-module.prx");
     let work_dir = work_dir(&test_dir);
     let lock = lock_path(&work_dir);
-    let copier = thread::spawn(move || {
-        for _ in 0..200 {
-            if lock.exists() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(lock.exists(), "conversion lock should be created");
-        fs::copy(source, target).expect("late module should copy");
-    });
+    let copier = copy_module_after_lock(source, target, lock);
     let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_SLEEP_MS", "500")]);
     copier.join().expect("late module copier should finish");
     assert_failed_process(

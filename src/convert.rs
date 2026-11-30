@@ -8,6 +8,7 @@ use crate::evidence::{
 use crate::process::{ProcessCaptureConfig, ProcessCaptureOutcome, run_process_capture};
 use crate::validate::validate_paths;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
@@ -19,6 +20,7 @@ pub const DEFAULT_VERSION_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_CONVERSION_TIMEOUT_SECONDS: u64 = 3600;
 const LOG_DIAGNOSTIC_PREFIX_BYTES: u64 = 8 * 1024;
 const VERSION_OUTPUT_MAX_BYTES: u64 = 8 * 1024;
+const MODULE_DIRECTORY_NAMES: [&str; 3] = ["sce_module", "sce_modules", "prx"];
 
 #[derive(Debug)]
 pub struct ConvertOptions {
@@ -183,16 +185,8 @@ fn cleanup_module_outputs(prepared: &PreparedConversion, preserve_module_outputs
     for module in &prepared.modules {
         let _ = fs::remove_file(&module.output_path);
     }
-    cleanup_current_module_outputs(prepared);
-}
-
-fn cleanup_current_module_outputs(prepared: &PreparedConversion) {
-    let Ok(current_modules) = discover_module_inputs(&prepared.input_path, &prepared.work_dir_path)
-    else {
-        return;
-    };
-    for module in current_modules {
-        let _ = fs::remove_file(&module.output_path);
+    for output_path in module_output_files(&prepared.work_dir_path) {
+        let _ = fs::remove_file(output_path);
     }
 }
 
@@ -255,6 +249,7 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
     for module in &modules {
         reject_existing_conversion_artifact(&module.output_path)?;
     }
+    reject_preexisting_module_outputs(&validated.work_dir_path)?;
     create_conversion_lock(&paths.lock, &stem)?;
     verify_publication_support(&paths, &stem)?;
     create_conversion_logs(&paths)?;
@@ -292,7 +287,7 @@ fn discover_module_inputs(input: &Path, work_dir: &Path) -> Result<Vec<PreparedM
         return Ok(Vec::new());
     };
     let mut modules = Vec::new();
-    for directory_name in ["sce_module", "sce_modules", "prx"] {
+    for directory_name in MODULE_DIRECTORY_NAMES {
         let directory = input_directory.join(directory_name);
         if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
             continue;
@@ -416,6 +411,41 @@ fn prepare_module(
         input_size_bytes: candidate.input_size_bytes,
         output_required,
     }
+}
+
+fn module_output_files(work_dir: &Path) -> Vec<PathBuf> {
+    let mut outputs = Vec::new();
+    for directory_name in MODULE_DIRECTORY_NAMES {
+        outputs.extend(read_module_output_files(
+            &work_dir.join("app0").join(directory_name),
+        ));
+    }
+    outputs.sort();
+    outputs
+}
+
+fn read_module_output_files(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(module_output_file)
+        .collect()
+}
+
+fn module_output_file(entry: fs::DirEntry) -> Option<PathBuf> {
+    let path = entry.path();
+    let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+    let is_output = entry.file_name().to_string_lossy().ends_with(".guest.prx");
+    (is_file && is_output).then_some(path)
+}
+
+fn reject_preexisting_module_outputs(work_dir: &Path) -> Result<(), String> {
+    for output_path in module_output_files(work_dir) {
+        reject_existing_conversion_artifact(&output_path)?;
+    }
+    Ok(())
 }
 
 fn conversion_paths(work_dir: &Path, stem: &str) -> ConversionPaths {
@@ -984,6 +1014,27 @@ fn assess_module_outputs(prepared: &PreparedConversion, assessment: &mut Convers
             return;
         }
     }
+    if let Some(output_path) = unexpected_module_output(prepared) {
+        assessment.fail(
+            "unexpected_module_output",
+            format!(
+                "backend produced converted module '{}' without a corresponding recorded module input",
+                output_path.display()
+            ),
+        );
+    }
+}
+
+fn unexpected_module_output(prepared: &PreparedConversion) -> Option<PathBuf> {
+    let expected_outputs: HashSet<PathBuf> = prepared
+        .modules
+        .iter()
+        .filter(|module| module.output_required)
+        .map(|module| module.output_path.clone())
+        .collect();
+    module_output_files(&prepared.work_dir_path)
+        .into_iter()
+        .find(|output_path| !expected_outputs.contains(output_path))
 }
 
 fn assess_output_artifact(

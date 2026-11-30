@@ -91,6 +91,9 @@ fn write_conversion_output(args: &[std::ffi::OsString]) -> Option<i32> {
         );
         return Some(2);
     }
+    if let Some(exit_code) = delete_sce_module_after_output_if_requested(args) {
+        return Some(exit_code);
+    }
     create_manifest_collision_if_requested(&output)
 }
 
@@ -163,6 +166,25 @@ fn is_elf_file(path: &std::path::Path) -> std::io::Result<bool> {
         Ok(()) => Ok(magic == *b"ELF"),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+fn delete_sce_module_after_output_if_requested(args: &[std::ffi::OsString]) -> Option<i32> {
+    let file_name = env::var_os("LUCIA_STUB_DELETE_SCE_MODULE_AFTER_OUTPUT")?;
+    if args.len() < 2 {
+        return Some(1);
+    }
+    let input = PathBuf::from(&args[args.len() - 2]);
+    let target = input.parent()?.join("sce_module").join(file_name);
+    match fs::remove_file(&target) {
+        Ok(()) => None,
+        Err(error) => {
+            eprintln!(
+                "stub backend failed to delete module input '{}': {error}",
+                target.display()
+            );
+            Some(2)
+        }
     }
 }
 
