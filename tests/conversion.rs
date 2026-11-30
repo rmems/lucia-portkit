@@ -379,6 +379,16 @@ fn zero_exit_without_output_is_never_reported_as_success() {
     });
 }
 
+fn assert_preflight_rejected(output: &Output, expected_stderr: &str, work_dir: &Path) {
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(output).contains(expected_stderr),
+        "unexpected stderr: {}",
+        stderr_text(output)
+    );
+    assert!(!manifest_path(work_dir).exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn dangling_symlink_at_artifact_path_is_rejected_before_launching_the_backend() {
@@ -394,13 +404,7 @@ fn dangling_symlink_at_artifact_path_is_rejected_before_launching_the_backend() 
 
     let output = run_convert(&input, &work_dir, &[]);
 
-    assert!(!output.status.success());
-    assert!(
-        stderr_text(&output).contains("already exists"),
-        "unexpected stderr: {}",
-        stderr_text(&output)
-    );
-    assert!(!manifest_path(&work_dir).exists());
+    assert_preflight_rejected(&output, "already exists", &work_dir);
 }
 
 #[test]
@@ -412,18 +416,12 @@ fn existing_output_is_rejected_before_launching_the_backend() {
 
     let output = run_convert(&input, &work_dir, &[]);
 
-    assert!(!output.status.success());
-    assert!(
-        stderr_text(&output).contains("already exists"),
-        "unexpected stderr: {}",
-        stderr_text(&output)
-    );
+    assert_preflight_rejected(&output, "already exists", &work_dir);
     assert_eq!(
         fs::read(output_path(&work_dir)).expect("existing output should remain"),
         b"keep me"
     );
     assert!(!stdout_path(&work_dir).exists());
-    assert!(!manifest_path(&work_dir).exists());
 }
 
 struct TimeoutScenario<'a> {
@@ -703,14 +701,8 @@ fn linked_module_output_directory_is_rejected_before_launching_the_backend() {
 
     let output = run_convert(&input, &work_dir, &[]);
 
-    assert!(!output.status.success());
-    assert!(
-        stderr_text(&output).contains("must not be a symlink or junction"),
-        "unexpected stderr: {}",
-        stderr_text(&output)
-    );
+    assert_preflight_rejected(&output, "must not be a symlink or junction", &work_dir);
     assert!(!stdout_path(&work_dir).exists());
-    assert!(!manifest_path(&work_dir).exists());
 }
 
 #[test]
