@@ -292,14 +292,14 @@ fn read_module_directory(
     work_dir: &Path,
 ) -> Result<Vec<PreparedModule>, String> {
     let mut entries = fs::read_dir(directory)
-        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|error| {
             format!(
                 "failed to read module directory '{}': {error}",
                 directory.display()
             )
         })?;
-    entries.sort_by_key(|entry| entry.file_name());
+    entries.sort_by_key(fs::DirEntry::file_name);
     let mut candidates = Vec::new();
     for entry in entries {
         if let Some(candidate) = inspect_module_candidate(entry)? {
