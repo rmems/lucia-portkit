@@ -177,6 +177,13 @@ fn cleanup_conversion_artifacts(prepared: &PreparedConversion, preserve_module_o
         for module in &prepared.modules {
             let _ = fs::remove_file(&module.output_path);
         }
+        if let Ok(current_modules) =
+            discover_module_inputs(&prepared.input_path, &prepared.work_dir_path)
+        {
+            for module in current_modules {
+                let _ = fs::remove_file(&module.output_path);
+            }
+        }
     }
 }
 

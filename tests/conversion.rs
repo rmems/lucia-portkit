@@ -794,4 +794,11 @@ fn module_added_during_conversion_fails_closed() {
         "module_input_set_changed"
     );
     assert!(!work_dir.join("lucia-module-root.converted.exe").exists());
+    assert!(
+        !work_dir
+            .join("app0")
+            .join("sce_module")
+            .join("late-module.prx.guest.prx")
+            .exists()
+    );
 }
