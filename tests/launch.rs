@@ -333,3 +333,32 @@ fn existing_launch_log_is_rejected_without_overwrite() {
     );
     assert!(!manifest_path(&work_dir).exists());
 }
+
+#[test]
+fn configured_expected_exit_code_is_accepted_and_recorded() {
+    let test_dir = TestDir::new("launch", "expected exit");
+    let artifact = copy_artifact(&test_dir);
+    let work_dir = work_dir(&test_dir);
+
+    let output = run_launch(
+        &artifact,
+        &work_dir,
+        &[
+            "--expect-stdout",
+            EXPECTED_STDOUT,
+            "--expect-exit-code",
+            "42",
+        ],
+        &[("LUCIA_LAUNCH_FIXTURE_EXIT", "42")],
+    );
+
+    assert!(
+        output.status.success(),
+        "expected success; stderr: {}",
+        stderr_text(&output)
+    );
+    let manifest = manifest_json(&work_dir);
+    assert_eq!(manifest["expectation"]["expected_exit_code"], 42);
+    assert_result_execution(&manifest, Some(42), false);
+    assert_result_classification(&manifest, "success", "completed", None);
+}

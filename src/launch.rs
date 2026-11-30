@@ -21,6 +21,7 @@ pub struct LaunchOptions {
     pub work_dir: PathBuf,
     pub timeout_seconds: u64,
     pub expected_stdout: Option<String>,
+    pub expected_exit_code: i32,
 }
 
 pub struct LaunchOutcome {
@@ -230,7 +231,7 @@ fn build_launch_manifest(
         },
         expectation: ExpectationProvenance {
             expected_stdout: options.expected_stdout.clone(),
-            expected_exit_code: 0,
+            expected_exit_code: options.expected_exit_code,
         },
         logs: LogProvenance {
             stdout_path: input.stdout_path.to_string_lossy().into_owned(),
@@ -356,13 +357,21 @@ fn apply_log_assessment(
     if let Some(error) = diagnostics.read_error {
         assessment.failure_kind = Some("log_read_failed".to_owned());
         assessment.message = Some(error);
-    } else if assessment.exit_code != Some(0) {
-        assessment.failure_kind = Some("exit_nonzero".to_owned());
+    } else if assessment.exit_code != Some(options.expected_exit_code) {
+        assessment.failure_kind = Some(
+            if options.expected_exit_code == 0 {
+                "exit_nonzero"
+            } else {
+                "exit_code_mismatch"
+            }
+            .to_owned(),
+        );
         assessment.message = Some(format!(
-            "artifact exited with code {}: {}",
+            "artifact exited with code {} instead of expected code {}: {}",
             assessment
                 .exit_code
                 .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
+            options.expected_exit_code,
             summarize_output(&diagnostics.stderr_prefix, "no stderr output")
         ));
     } else if options.expected_stdout.is_some() && diagnostics.stdout_matches_expected != Some(true)

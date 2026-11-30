@@ -6,8 +6,11 @@ use common::{TestDir, stderr_text, work_dir};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::Duration;
 
 fn fixture_source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -35,7 +38,7 @@ fn stdout_path(work_dir: &Path) -> PathBuf {
 }
 
 fn lock_path(work_dir: &Path) -> PathBuf {
-    work_dir.join("fixture input.conversion.lock")
+    work_dir.join(".conversion.lock")
 }
 
 fn partial_output_path(work_dir: &Path) -> PathBuf {
@@ -133,6 +136,23 @@ fn manifest_json(work_dir: &Path) -> Value {
     .expect("manifest should be valid JSON")
 }
 
+fn copy_module_after_lock(
+    source: PathBuf,
+    target: PathBuf,
+    lock: PathBuf,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        for _ in 0..200 {
+            if lock.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock.exists(), "conversion lock should be created");
+        fs::copy(source, target).expect("late module should copy");
+    })
+}
+
 fn assert_failed_process(output: &Output, expected_stderr: &str) {
     assert!(!output.status.success());
     assert!(
@@ -185,7 +205,7 @@ fn stub_backend_produces_expected_artifact_and_versioned_manifest() {
     );
 
     let manifest = manifest_json(&work_dir);
-    assert_eq!(manifest["schema_version"], 2);
+    assert_eq!(manifest["schema_version"], 3);
     assert_eq!(manifest["backend"]["kind"], "anyps5-relinker");
     assert_eq!(manifest["backend"]["expected_revision"], "62bd7dd");
     assert_eq!(manifest["backend"]["reported_revision"], "62bd7dd");
@@ -360,6 +380,16 @@ fn zero_exit_without_output_is_never_reported_as_success() {
     });
 }
 
+fn assert_preflight_rejected(output: &Output, expected_stderr: &str, work_dir: &Path) {
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(output).contains(expected_stderr),
+        "unexpected stderr: {}",
+        stderr_text(output)
+    );
+    assert!(!manifest_path(work_dir).exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn dangling_symlink_at_artifact_path_is_rejected_before_launching_the_backend() {
@@ -375,13 +405,7 @@ fn dangling_symlink_at_artifact_path_is_rejected_before_launching_the_backend() 
 
     let output = run_convert(&input, &work_dir, &[]);
 
-    assert!(!output.status.success());
-    assert!(
-        stderr_text(&output).contains("already exists"),
-        "unexpected stderr: {}",
-        stderr_text(&output)
-    );
-    assert!(!manifest_path(&work_dir).exists());
+    assert_preflight_rejected(&output, "already exists", &work_dir);
 }
 
 #[test]
@@ -393,18 +417,12 @@ fn existing_output_is_rejected_before_launching_the_backend() {
 
     let output = run_convert(&input, &work_dir, &[]);
 
-    assert!(!output.status.success());
-    assert!(
-        stderr_text(&output).contains("already exists"),
-        "unexpected stderr: {}",
-        stderr_text(&output)
-    );
+    assert_preflight_rejected(&output, "already exists", &work_dir);
     assert_eq!(
         fs::read(output_path(&work_dir)).expect("existing output should remain"),
         b"keep me"
     );
     assert!(!stdout_path(&work_dir).exists());
-    assert!(!manifest_path(&work_dir).exists());
 }
 
 struct TimeoutScenario<'a> {
@@ -537,4 +555,428 @@ fn manifest_write_failure_rolls_back_published_output() {
     assert!(!output_path(&work_dir).exists());
     assert!(!partial_output_path(&work_dir).exists());
     assert!(!lock_path(&work_dir).exists());
+}
+
+fn copy_multi_module_fixture(test_dir: &TestDir) -> PathBuf {
+    let input_root = test_dir.path().join("input-tree");
+    let module_dir = input_root.join("sce_module");
+    fs::create_dir_all(&module_dir).expect("module directory should exist");
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multi-module");
+    let input = input_root.join("lucia-module-root.elf");
+    fs::copy(fixture_root.join("lucia-module-root.elf"), &input).expect("root fixture should copy");
+    fs::copy(
+        fixture_root.join("sce_module/lucia-module.prx"),
+        module_dir.join("lucia-module.prx"),
+    )
+    .expect("module fixture should copy");
+    input
+}
+
+fn multi_module_dir(input: &Path) -> PathBuf {
+    input
+        .parent()
+        .expect("input should have a parent")
+        .join("sce_module")
+}
+
+fn copy_backup_module(module_dir: &Path) {
+    fs::copy(
+        module_dir.join("lucia-module.prx"),
+        module_dir.join("lucia-module.prx.esbak"),
+    )
+    .expect("backup module should copy");
+}
+
+fn successful_module_manifest(input: &Path, work_dir: &Path, envs: &[(&str, &str)]) -> Value {
+    let output = run_convert(input, work_dir, envs);
+    assert!(
+        output.status.success(),
+        "expected success; stderr: {}",
+        stderr_text(&output)
+    );
+    module_manifest(work_dir)
+}
+
+fn module_manifest(work_dir: &Path) -> Value {
+    serde_json::from_str(
+        &fs::read_to_string(work_dir.join("lucia-module-root.conversion-manifest.json"))
+            .expect("manifest should be readable"),
+    )
+    .expect("manifest should be valid JSON")
+}
+
+fn assert_module_command(manifest: &Value) {
+    let args = manifest["command"]["args"]
+        .as_array()
+        .expect("command args should be an array");
+    assert!(!args.iter().any(|argument| argument == "--skip-sce-module"));
+}
+
+fn assert_module_provenance(manifest: &Value) {
+    let modules = manifest["modules"]
+        .as_array()
+        .expect("modules should be an array");
+    assert_eq!(modules.len(), 1);
+    assert_module_input(&modules[0]);
+    assert_module_output(&modules[0]);
+}
+
+fn assert_module_input(module: &Value) {
+    assert_eq!(module["source_directory"], "sce_module");
+    assert_eq!(module["input"]["sha256"].as_str().map(str::len), Some(64));
+    assert_eq!(module["input"]["size_bytes"], 2560);
+}
+
+fn assert_module_output(module: &Value) {
+    assert_eq!(module["output"]["sha256"].as_str().map(str::len), Some(64));
+    let path = module["output"]["path"]
+        .as_str()
+        .expect("module output path");
+    assert!(path.ends_with(r"app0\sce_module\lucia-module.prx.guest.prx"));
+}
+
+#[test]
+fn module_layout_omits_skip_flag_and_records_module_provenance() {
+    let test_dir = TestDir::new("conversion", "multi module");
+    let input = copy_multi_module_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let manifest = successful_module_manifest(&input, &work_dir, &[]);
+    assert_module_command(&manifest);
+    assert_module_provenance(&manifest);
+}
+
+#[test]
+fn missing_module_output_fails_conversion_with_evidence() {
+    let run = prepared_module_conversion(
+        "missing module output",
+        &[("LUCIA_STUB_OMIT_MODULE_OUTPUT", "1")],
+    );
+    assert_failed_process(&run.output, "did not produce converted module");
+    let manifest = module_manifest(&run.work_dir);
+    assert_eq!(manifest["result"]["failure_kind"], "module_output_missing");
+    assert!(
+        !run.work_dir
+            .join("lucia-module-root.converted.exe")
+            .exists()
+    );
+}
+
+#[test]
+fn elf_module_without_prx_extension_is_discovered() {
+    let test_dir = TestDir::new("conversion", "extended module name");
+    let input = copy_multi_module_fixture(&test_dir);
+    let module_dir = multi_module_dir(&input);
+    fs::rename(
+        module_dir.join("lucia-module.prx"),
+        module_dir.join("lucia-module.sprx"),
+    )
+    .expect("module should rename");
+    let work_dir = work_dir(&test_dir);
+    let manifest = successful_module_manifest(&input, &work_dir, &[]);
+    let module = &manifest["modules"][0];
+    assert!(
+        module["input"]["path"]
+            .as_str()
+            .expect("module input path")
+            .ends_with("lucia-module.sprx")
+    );
+    assert!(
+        module["output"]["path"]
+            .as_str()
+            .expect("module output path")
+            .ends_with(r"app0\sce_module\lucia-module.sprx.guest.prx")
+    );
+}
+
+struct ModuleConversionRun {
+    _test_dir: TestDir,
+    work_dir: PathBuf,
+    output: Output,
+}
+
+fn run_prepared_module_conversion(
+    test_name: &str,
+    envs: &[(&str, &str)],
+    prepare: impl FnOnce(&TestDir, &Path, &Path) -> io::Result<()>,
+) -> Option<ModuleConversionRun> {
+    let test_dir = TestDir::new("conversion", test_name);
+    let input = copy_multi_module_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    if let Err(error) = prepare(&test_dir, &input, &work_dir) {
+        eprintln!("skipping prepared conversion assertion: {error}");
+        return None;
+    }
+    let output = run_convert(&input, &work_dir, envs);
+    Some(ModuleConversionRun {
+        _test_dir: test_dir,
+        work_dir,
+        output,
+    })
+}
+
+fn prepared_module_conversion(test_name: &str, envs: &[(&str, &str)]) -> ModuleConversionRun {
+    run_prepared_module_conversion(test_name, envs, |_, _, _| Ok(()))
+        .expect("infallible conversion preparation")
+}
+
+#[cfg(windows)]
+fn assert_linked_module_preflight(
+    test_name: &str,
+    expected_stderr: &str,
+    prepare: impl FnOnce(&TestDir, &Path, &Path) -> io::Result<()>,
+) {
+    let Some(run) = run_prepared_module_conversion(test_name, &[], prepare) else {
+        return;
+    };
+    assert_preflight_rejected(&run.output, expected_stderr, &run.work_dir);
+    assert!(!stdout_path(&run.work_dir).exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_module_output_directory_is_rejected_before_launching_the_backend() {
+    assert_linked_module_preflight(
+        "linked module output",
+        "must not be a symlink or junction",
+        |test_dir, _, work_dir| {
+            let external_target = test_dir.path().join("external module output");
+            fs::create_dir_all(&external_target)?;
+            let app0 = work_dir.join("app0");
+            fs::create_dir_all(&app0)?;
+            std::os::windows::fs::symlink_dir(&external_target, app0.join("sce_module"))
+        },
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_module_file_is_rejected_before_launching_the_backend() {
+    assert_linked_module_preflight(
+        "linked module input",
+        "must not be a symlink or reparse point",
+        |test_dir, input, _| {
+            let module = multi_module_dir(input).join("lucia-module.prx");
+            let external_target = test_dir.path().join("external-module.prx");
+            fs::copy(&module, &external_target)?;
+            fs::remove_file(&module)?;
+            std::os::windows::fs::symlink_file(&external_target, &module)
+        },
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_module_output_file_is_rejected_before_launching_the_backend() {
+    assert_linked_module_preflight(
+        "linked module output file",
+        "already exists",
+        |test_dir, _, work_dir| {
+            let external_target = test_dir.path().join("external-output.prx");
+            fs::write(&external_target, b"external output")?;
+            let output_dir = work_dir.join("app0").join("sce_module");
+            fs::create_dir_all(&output_dir)?;
+            std::os::windows::fs::symlink_file(&external_target, output_dir.join("stale.GUEST.PRX"))
+        },
+    );
+}
+
+fn backup_module_manifest(
+    test_name: &str,
+    envs: &[(&str, &str)],
+    mutate: impl FnOnce(&Path),
+) -> Value {
+    let test_dir = TestDir::new("conversion", test_name);
+    let input = copy_multi_module_fixture(&test_dir);
+    let module_dir = multi_module_dir(&input);
+    mutate(&module_dir);
+    copy_backup_module(&module_dir);
+    let work_dir = work_dir(&test_dir);
+    successful_module_manifest(&input, &work_dir, envs)
+}
+
+#[test]
+fn backup_copy_is_recorded_without_requiring_output() {
+    let manifest = backup_module_manifest("backup module copy", &[], |_| {});
+    assert_backup_module_without_output(&manifest);
+}
+
+#[test]
+fn failed_conversion_rolls_back_generated_module_outputs() {
+    let run = prepared_module_conversion(
+        "module rollback",
+        &[("LUCIA_STUB_CREATE_MANIFEST_COLLISION", "1")],
+    );
+    assert_failed_process(&run.output, "failed to write conversion manifest");
+    let module_output = run
+        .work_dir
+        .join("app0")
+        .join("sce_module")
+        .join("lucia-module.prx.guest.prx");
+    assert!(!module_output.exists());
+    assert!(
+        !run.work_dir
+            .join("lucia-module-root.converted.exe")
+            .exists()
+    );
+}
+
+fn backup_module(manifest: &Value) -> &Value {
+    let modules = manifest["modules"].as_array().expect("modules array");
+    assert_eq!(modules.len(), 2);
+    modules
+        .iter()
+        .find(|module| {
+            module["input"]["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(".esbak"))
+        })
+        .expect("backup module provenance")
+}
+
+fn assert_backup_module_without_output(manifest: &Value) {
+    assert!(backup_module(manifest)["output"]["sha256"].is_null());
+}
+
+fn assert_backup_module_with_output(manifest: &Value) {
+    assert!(backup_module(manifest)["output"]["sha256"].is_string());
+}
+
+fn write_module_without_soname(source: &Path, target: &Path) {
+    let mut bytes = fs::read(source).expect("module fixture should be readable");
+    let dynamic_offset = 0x600;
+    for index in 0..16 {
+        let entry = dynamic_offset + index * 16;
+        let tag = u64::from_le_bytes(bytes[entry..entry + 8].try_into().expect("tag"));
+        if tag == 14 {
+            bytes[entry..entry + 8].copy_from_slice(&0x6fff_0000_u64.to_le_bytes());
+            fs::write(target, bytes).expect("patched module should write");
+            return;
+        }
+    }
+    panic!("fixture module should contain a SONAME dynamic entry");
+}
+
+fn write_module_nonutf_soname(source: &Path, target: &Path) {
+    let mut bytes = fs::read(source).expect("module fixture should be readable");
+    let soname = b"lucia-module.prx";
+    let position = bytes
+        .windows(soname.len())
+        .position(|window| window == soname)
+        .expect("fixture module should contain its SONAME string");
+    bytes[position] = 0xff;
+    fs::write(target, bytes).expect("patched module should write");
+}
+
+#[test]
+fn backup_copy_without_soname_requires_output() {
+    let manifest = backup_module_manifest(
+        "sonameless backup module",
+        &[("LUCIA_STUB_CONVERT_BACKUP_MODULES", "1")],
+        |module_dir| {
+            let module = module_dir.join("lucia-module.prx");
+            write_module_without_soname(&module, &module);
+        },
+    );
+    assert_backup_module_with_output(&manifest);
+}
+
+#[test]
+fn backup_copy_with_nonutf_soname_is_recorded_without_requiring_output() {
+    let manifest = backup_module_manifest("nonutf soname backup module", &[], |module_dir| {
+        let module = module_dir.join("lucia-module.prx");
+        write_module_nonutf_soname(&module, &module);
+    });
+    assert_backup_module_without_output(&manifest);
+}
+
+#[test]
+fn rollback_scan_failure_is_reported_and_lock_is_retained() {
+    let run = prepared_module_conversion(
+        "module rollback scan failure",
+        &[("LUCIA_STUB_REPLACE_MODULE_OUTPUT_DIRECTORY", "1")],
+    );
+    assert_failed_process(&run.output, "rollback incomplete");
+    let manifest = module_manifest(&run.work_dir);
+    assert_eq!(manifest["result"]["failure_kind"], "module_output_missing");
+    assert!(lock_path(&run.work_dir).exists());
+}
+
+#[test]
+fn rollback_removal_failure_is_reported_and_lock_is_retained() {
+    let run = prepared_module_conversion(
+        "module rollback removal failure",
+        &[("LUCIA_STUB_MODULE_OUTPUT_IS_DIRECTORY", "1")],
+    );
+    assert_failed_process(&run.output, "failed to remove module output artifact");
+    assert!(lock_path(&run.work_dir).exists());
+}
+
+#[test]
+fn transient_module_added_and_removed_during_conversion_fails_closed() {
+    let test_dir = TestDir::new("conversion", "transient module during conversion");
+    let input = copy_multi_module_fixture(&test_dir);
+    let module_dir = multi_module_dir(&input);
+    let source = module_dir.join("lucia-module.prx");
+    let target = module_dir.join("transient-module.prx");
+    let work_dir = work_dir(&test_dir);
+    let lock = lock_path(&work_dir);
+    let copier = copy_module_after_lock(source, target, lock);
+    let output = run_convert(
+        &input,
+        &work_dir,
+        &[
+            ("LUCIA_STUB_SLEEP_MS", "500"),
+            (
+                "LUCIA_STUB_DELETE_SCE_MODULE_AFTER_OUTPUT",
+                "transient-module.prx",
+            ),
+        ],
+    );
+    copier
+        .join()
+        .expect("transient module copier should finish");
+    assert_failed_process(&output, "backend produced converted module");
+    let manifest = module_manifest(&work_dir);
+    assert_eq!(
+        manifest["result"]["failure_kind"],
+        "unexpected_module_output"
+    );
+    assert!(
+        !work_dir
+            .join("app0")
+            .join("sce_module")
+            .join("transient-module.prx.guest.prx")
+            .exists()
+    );
+}
+
+#[test]
+fn module_added_during_conversion_fails_closed() {
+    let test_dir = TestDir::new("conversion", "module added during conversion");
+    let input = copy_multi_module_fixture(&test_dir);
+    let module_dir = multi_module_dir(&input);
+    let source = module_dir.join("lucia-module.prx");
+    let target = module_dir.join("late-module.prx");
+    let work_dir = work_dir(&test_dir);
+    let lock = lock_path(&work_dir);
+    let copier = copy_module_after_lock(source, target, lock);
+    let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_SLEEP_MS", "500")]);
+    copier.join().expect("late module copier should finish");
+    assert_failed_process(
+        &output,
+        "module input set changed while conversion was running",
+    );
+    let manifest = module_manifest(&work_dir);
+    assert_eq!(
+        manifest["result"]["failure_kind"],
+        "module_input_set_changed"
+    );
+    assert!(!work_dir.join("lucia-module-root.converted.exe").exists());
+    assert!(
+        !work_dir
+            .join("app0")
+            .join("sce_module")
+            .join("late-module.prx.guest.prx")
+            .exists()
+    );
 }
