@@ -51,6 +51,10 @@ fn read_named_module_directory(
 ) -> Result<Vec<PreparedModule>, String> {
     let directory = input_directory.join(directory_name);
     match fs::symlink_metadata(&directory) {
+        Ok(metadata) if is_link_or_reparse_point(&metadata) => Err(format!(
+            "module directory '{}' must not be a symlink or junction; use a real directory",
+            directory.display()
+        )),
         Ok(metadata) if metadata.is_dir() => {
             read_module_directory(&directory, directory_name, work_dir)
         }
@@ -96,24 +100,44 @@ fn read_module_directory(
         .collect())
 }
 
+fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink() || is_platform_reparse_point(metadata)
+}
+
+#[cfg(windows)]
+fn is_platform_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_platform_reparse_point(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
 fn encoded_file_name(file_name: &OsString) -> &[u8] {
     file_name.as_os_str().as_encoded_bytes()
 }
 
 fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidate>, String> {
-    if !entry
-        .file_type()
-        .map_err(|error| {
-            format!(
-                "failed to inspect module artifact '{}': {error}",
-                entry.path().display()
-            )
-        })?
-        .is_file()
-    {
+    let input_path = entry.path();
+    let metadata = entry.metadata().map_err(|error| {
+        format!(
+            "failed to inspect module artifact '{}': {error}",
+            input_path.display()
+        )
+    })?;
+    if is_link_or_reparse_point(&metadata) {
+        return Err(format!(
+            "module artifact '{}' must not be a symlink or reparse point; use a real file",
+            input_path.display()
+        ));
+    }
+    if !metadata.is_file() {
         return Ok(None);
     }
-    let input_path = entry.path();
     let file_name = entry.file_name();
     if encoded_file_name(&file_name).ends_with(b".guest.prx")
         || !is_elf_file(&input_path).map_err(|error| {
@@ -131,15 +155,7 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
             input_path.display()
         )
     })?;
-    let input_size_bytes = entry
-        .metadata()
-        .map_err(|error| {
-            format!(
-                "failed to inspect module artifact '{}': {error}",
-                input_path.display()
-            )
-        })?
-        .len();
+    let input_size_bytes = metadata.len();
     Ok(Some(ModuleCandidate {
         identity: elf_module_identity(&input_path).unwrap_or_default(),
         input_path,
