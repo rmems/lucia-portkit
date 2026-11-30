@@ -5,5 +5,6 @@ mod elf;
 mod evidence;
 pub mod launch;
 mod launch_logs;
+mod module_layout;
 mod process;
 pub mod validate;

@@ -3,7 +3,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
 use std::time::Duration;
@@ -62,13 +62,16 @@ fn delete_input_if_requested(args: &[std::ffi::OsString]) -> Option<i32> {
     if env::var_os("LUCIA_STUB_DELETE_INPUT").is_none() || args.len() < 2 {
         return None;
     }
-    let input = PathBuf::from(&args[args.len() - 2]);
-    match fs::remove_file(&input) {
+    remove_file_or_report(&PathBuf::from(&args[args.len() - 2]), "input")
+}
+
+fn remove_file_or_report(target: &Path, description: &str) -> Option<i32> {
+    match fs::remove_file(target) {
         Ok(()) => None,
         Err(error) => {
             eprintln!(
-                "stub backend failed to delete input '{}': {error}",
-                input.display()
+                "stub backend failed to delete {description} '{}': {error}",
+                target.display()
             );
             Some(2)
         }
@@ -176,16 +179,7 @@ fn delete_sce_module_after_output_if_requested(args: &[std::ffi::OsString]) -> O
     }
     let input = PathBuf::from(&args[args.len() - 2]);
     let target = input.parent()?.join("sce_module").join(file_name);
-    match fs::remove_file(&target) {
-        Ok(()) => None,
-        Err(error) => {
-            eprintln!(
-                "stub backend failed to delete module input '{}': {error}",
-                target.display()
-            );
-            Some(2)
-        }
-    }
+    remove_file_or_report(&target, "module input")
 }
 
 fn create_manifest_collision_if_requested(output: &std::path::Path) -> Option<i32> {
