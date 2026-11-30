@@ -230,6 +230,7 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
     let backend_hash = sha256_file(&backend_path)
         .map_err(|error| format!("failed to hash backend executable: {error}"))?;
     create_conversion_lock(&paths.lock, &stem)?;
+    let mut lock_guard = ConversionLockGuard::new(&paths.lock);
     let modules = discover_module_inputs(&validated.input_path, &validated.work_dir_path)?;
     for module in &modules {
         reject_existing_conversion_artifact(&module.output_path)?;
@@ -248,6 +249,7 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
         paths.partial_output.clone().into_os_string(),
     ]);
 
+    lock_guard.disarm();
     Ok(PreparedConversion {
         input_path: validated.input_path,
         work_dir_path: validated.work_dir_path,
@@ -264,6 +266,32 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
         conversion_args,
         modules,
     })
+}
+
+struct ConversionLockGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl ConversionLockGuard {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConversionLockGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn reject_preexisting_module_outputs(work_dir: &Path) -> Result<(), String> {
@@ -829,65 +857,77 @@ fn assess_module_outputs(prepared: &PreparedConversion, assessment: &mut Convers
         .iter()
         .filter(|module| module.output_required)
     {
-        let inspection = inspect_artifact(&module.output_path);
-        match inspection.provenance.size_bytes {
-            Some(0) => {
-                assessment.fail(
-                    "module_output_empty",
-                    format!(
-                        "backend exited successfully but produced an empty converted module '{}'",
-                        module.output_path.display()
-                    ),
-                );
-                return;
-            }
-            Some(_) if inspection.provenance.sha256.is_none() => {
-                assessment.fail(
-                    "module_output_hash_failed",
-                    inspection.hash_error.clone().unwrap_or_else(|| {
-                        format!(
-                            "backend exited successfully but converted module '{}' could not be hashed",
-                            module.output_path.display()
-                        )
-                    }),
-                );
-                return;
-            }
-            Some(_) => {}
-            None => {
-                assessment.fail(
-                    "module_output_missing",
-                    format!(
-                        "backend exited successfully but did not produce converted module '{}'",
-                        module.output_path.display()
-                    ),
-                );
-                return;
-            }
+        if let Some((failure_kind, message)) = module_output_problem(module) {
+            assessment.fail(failure_kind, message);
+            return;
         }
     }
-    if let Some(output_path) = unexpected_module_output(prepared) {
-        assessment.fail(
+    assess_unexpected_module_output(prepared, assessment);
+}
+
+fn module_output_problem(module: &PreparedModule) -> Option<(&'static str, String)> {
+    let inspection = inspect_artifact(&module.output_path);
+    match inspection.provenance.size_bytes {
+        Some(0) => Some((
+            "module_output_empty",
+            format!(
+                "backend exited successfully but produced an empty converted module '{}'",
+                module.output_path.display()
+            ),
+        )),
+        Some(_) if inspection.provenance.sha256.is_none() => Some((
+            "module_output_hash_failed",
+            inspection.hash_error.unwrap_or_else(|| {
+                format!(
+                    "backend exited successfully but converted module '{}' could not be hashed",
+                    module.output_path.display()
+                )
+            }),
+        )),
+        Some(_) => None,
+        None => Some((
+            "module_output_missing",
+            format!(
+                "backend exited successfully but did not produce converted module '{}'",
+                module.output_path.display()
+            ),
+        )),
+    }
+}
+
+fn assess_unexpected_module_output(
+    prepared: &PreparedConversion,
+    assessment: &mut ConversionAssessment,
+) {
+    match unexpected_module_output(prepared) {
+        Ok(Some(output_path)) => assessment.fail(
             "unexpected_module_output",
             format!(
                 "backend produced converted module '{}' without a corresponding recorded module input",
                 output_path.display()
             ),
-        );
+        ),
+        Ok(None) => {}
+        Err(error) => assessment.fail(
+            "module_output_scan_failed",
+            format!("failed to scan converted module outputs after conversion: {error}"),
+        ),
     }
 }
 
-fn unexpected_module_output(prepared: &PreparedConversion) -> Option<PathBuf> {
+fn unexpected_module_output(prepared: &PreparedConversion) -> Result<Option<PathBuf>, String> {
     let expected_outputs: HashSet<PathBuf> = prepared
         .modules
         .iter()
         .filter(|module| module.output_required)
         .map(|module| module.output_path.clone())
         .collect();
-    module_output_files(&prepared.work_dir_path)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|output_path| !expected_outputs.contains(output_path))
+    for output_path in module_output_files(&prepared.work_dir_path)? {
+        if !expected_outputs.contains(&output_path) {
+            return Ok(Some(output_path));
+        }
+    }
+    Ok(None)
 }
 
 fn assess_output_artifact(

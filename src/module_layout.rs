@@ -34,22 +34,32 @@ pub(crate) fn discover_module_inputs(
     };
     let mut modules = Vec::new();
     for directory_name in MODULE_DIRECTORY_NAMES {
-        let directory = input_directory.join(directory_name);
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.is_dir() => {
-                modules.extend(read_module_directory(&directory, directory_name, work_dir)?)
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "failed to inspect module directory '{}': {error}",
-                    directory.display()
-                ));
-            }
-        }
+        modules.extend(read_named_module_directory(
+            input_directory,
+            directory_name,
+            work_dir,
+        )?);
     }
     Ok(modules)
+}
+
+fn read_named_module_directory(
+    input_directory: &Path,
+    directory_name: &str,
+    work_dir: &Path,
+) -> Result<Vec<PreparedModule>, String> {
+    let directory = input_directory.join(directory_name);
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {
+            read_module_directory(&directory, directory_name, work_dir)
+        }
+        Ok(_) => Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!(
+            "failed to inspect module directory '{}': {error}",
+            directory.display()
+        )),
+    }
 }
 
 fn read_module_directory(
@@ -190,15 +200,32 @@ fn read_module_output_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
             ));
         }
     };
-    Ok(entries
-        .filter_map(Result::ok)
-        .filter_map(module_output_file)
-        .collect())
+    let mut outputs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "failed to inspect module output directory '{}': {error}",
+                directory.display()
+            )
+        })?;
+        if let Some(output) = module_output_file(&entry)? {
+            outputs.push(output);
+        }
+    }
+    Ok(outputs)
 }
 
-fn module_output_file(entry: fs::DirEntry) -> Option<PathBuf> {
+fn module_output_file(entry: &fs::DirEntry) -> Result<Option<PathBuf>, String> {
     let path = entry.path();
-    let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+    let is_file = entry
+        .file_type()
+        .map_err(|error| {
+            format!(
+                "failed to inspect module output artifact '{}': {error}",
+                path.display()
+            )
+        })?
+        .is_file();
     let is_output = entry.file_name().to_string_lossy().ends_with(".guest.prx");
-    (is_file && is_output).then_some(path)
+    Ok((is_file && is_output).then_some(path))
 }
