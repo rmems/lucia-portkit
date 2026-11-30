@@ -145,13 +145,11 @@ fn convert_prepared(
     assessment.elapsed_ms = elapsed_millis(started.elapsed());
     assessment.success = assessment.failure_kind.is_none();
     let success = assessment.success;
-    let manifest = build_conversion_manifest(
-        options,
-        &prepared,
-        &assessment,
-        output_inspection,
-        &module_output_inspections,
-    );
+    let artifact_evidence = ConversionArtifactEvidence {
+        output: output_inspection,
+        modules: module_output_inspections,
+    };
+    let manifest = build_conversion_manifest(options, &prepared, &assessment, artifact_evidence);
     let result =
         write_manifest_json(&prepared.manifest_path, &manifest).map(|()| ConversionOutcome {
             success,
@@ -1050,13 +1048,21 @@ fn publish_output_artifact(
     }
 }
 
+struct ConversionArtifactEvidence {
+    output: ArtifactInspection,
+    modules: HashMap<PathBuf, ArtifactInspection>,
+}
+
 fn build_conversion_manifest(
     options: &ConvertOptions,
     prepared: &PreparedConversion,
     assessment: &ConversionAssessment,
-    output_inspection: ArtifactInspection,
-    module_output_inspections: &HashMap<PathBuf, ArtifactInspection>,
+    artifact_evidence: ConversionArtifactEvidence,
 ) -> ConversionManifest {
+    let ConversionArtifactEvidence {
+        output: output_inspection,
+        modules: module_output_inspections,
+    } = artifact_evidence;
     ConversionManifest {
         schema_version: 3,
         generated_at_unix_seconds: unix_seconds(),
@@ -1077,7 +1083,7 @@ fn build_conversion_manifest(
         modules: prepared
             .modules
             .iter()
-            .map(|module| module_provenance(module, module_output_inspections))
+            .map(|module| module_provenance(module, &module_output_inspections))
             .collect(),
         output: output_inspection.provenance,
         command: CommandProvenance {
