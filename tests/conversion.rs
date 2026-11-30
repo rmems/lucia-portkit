@@ -6,6 +6,7 @@ use common::{TestDir, stderr_text, work_dir};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -684,80 +685,90 @@ fn elf_module_without_prx_extension_is_discovered() {
 }
 
 #[cfg(windows)]
-#[test]
-fn linked_module_output_directory_is_rejected_before_launching_the_backend() {
-    let test_dir = TestDir::new("conversion", "linked module output");
+fn assert_linked_module_preflight(
+    test_name: &str,
+    expected_stderr: &str,
+    prepare: impl FnOnce(&TestDir, &Path, &Path) -> io::Result<()>,
+) {
+    let test_dir = TestDir::new("conversion", test_name);
     let input = copy_multi_module_fixture(&test_dir);
     let work_dir = work_dir(&test_dir);
-    let external_target = test_dir.path().join("external module output");
-    fs::create_dir_all(&external_target).expect("external target should exist");
-    let app0 = work_dir.join("app0");
-    fs::create_dir_all(&app0).expect("app0 should exist");
-    if let Err(error) = std::os::windows::fs::symlink_dir(&external_target, app0.join("sce_module"))
-    {
-        eprintln!("skipping linked-output assertion; symlink creation unavailable: {error}");
+    if let Err(error) = prepare(&test_dir, &input, &work_dir) {
+        eprintln!("skipping linked-artifact assertion; symlink creation unavailable: {error}");
         return;
     }
 
     let output = run_convert(&input, &work_dir, &[]);
 
-    assert_preflight_rejected(&output, "must not be a symlink or junction", &work_dir);
+    assert_preflight_rejected(&output, expected_stderr, &work_dir);
     assert!(!stdout_path(&work_dir).exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_module_output_directory_is_rejected_before_launching_the_backend() {
+    assert_linked_module_preflight(
+        "linked module output",
+        "must not be a symlink or junction",
+        |test_dir, _, work_dir| {
+            let external_target = test_dir.path().join("external module output");
+            fs::create_dir_all(&external_target)?;
+            let app0 = work_dir.join("app0");
+            fs::create_dir_all(&app0)?;
+            std::os::windows::fs::symlink_dir(&external_target, app0.join("sce_module"))
+        },
+    );
 }
 
 #[cfg(windows)]
 #[test]
 fn linked_module_file_is_rejected_before_launching_the_backend() {
-    let test_dir = TestDir::new("conversion", "linked module input");
-    let input = copy_multi_module_fixture(&test_dir);
-    let module_dir = multi_module_dir(&input);
-    let module = module_dir.join("lucia-module.prx");
-    let external_target = test_dir.path().join("external-module.prx");
-    fs::copy(&module, &external_target).expect("external module should copy");
-    fs::remove_file(&module).expect("original module should be removed");
-    if let Err(error) = std::os::windows::fs::symlink_file(&external_target, &module) {
-        eprintln!("skipping linked-module assertion; symlink creation unavailable: {error}");
-        return;
-    }
-    let work_dir = work_dir(&test_dir);
-
-    let output = run_convert(&input, &work_dir, &[]);
-
-    assert_preflight_rejected(&output, "must not be a symlink or reparse point", &work_dir);
-    assert!(!stdout_path(&work_dir).exists());
+    assert_linked_module_preflight(
+        "linked module input",
+        "must not be a symlink or reparse point",
+        |test_dir, input, _| {
+            let module = multi_module_dir(input).join("lucia-module.prx");
+            let external_target = test_dir.path().join("external-module.prx");
+            fs::copy(&module, &external_target)?;
+            fs::remove_file(&module)?;
+            std::os::windows::fs::symlink_file(&external_target, &module)
+        },
+    );
 }
 
 #[cfg(windows)]
 #[test]
 fn linked_module_output_file_is_rejected_before_launching_the_backend() {
-    let test_dir = TestDir::new("conversion", "linked module output file");
+    assert_linked_module_preflight(
+        "linked module output file",
+        "already exists",
+        |test_dir, _, work_dir| {
+            let external_target = test_dir.path().join("external-output.prx");
+            fs::write(&external_target, b"external output")?;
+            let output_dir = work_dir.join("app0").join("sce_module");
+            fs::create_dir_all(&output_dir)?;
+            std::os::windows::fs::symlink_file(&external_target, output_dir.join("stale.guest.prx"))
+        },
+    );
+}
+
+fn backup_module_manifest(
+    test_name: &str,
+    envs: &[(&str, &str)],
+    mutate: impl FnOnce(&Path),
+) -> Value {
+    let test_dir = TestDir::new("conversion", test_name);
     let input = copy_multi_module_fixture(&test_dir);
+    let module_dir = multi_module_dir(&input);
+    mutate(&module_dir);
+    copy_backup_module(&module_dir);
     let work_dir = work_dir(&test_dir);
-    let external_target = test_dir.path().join("external-output.prx");
-    fs::write(&external_target, b"external output").expect("external output should write");
-    let output_dir = work_dir.join("app0").join("sce_module");
-    fs::create_dir_all(&output_dir).expect("module output directory should exist");
-    if let Err(error) =
-        std::os::windows::fs::symlink_file(&external_target, output_dir.join("stale.guest.prx"))
-    {
-        eprintln!("skipping linked-output-file assertion; symlink creation unavailable: {error}");
-        return;
-    }
-
-    let output = run_convert(&input, &work_dir, &[]);
-
-    assert_preflight_rejected(&output, "already exists", &work_dir);
-    assert!(!stdout_path(&work_dir).exists());
+    successful_module_manifest(&input, &work_dir, envs)
 }
 
 #[test]
 fn backup_copy_is_recorded_without_requiring_output() {
-    let test_dir = TestDir::new("conversion", "backup module copy");
-    let input = copy_multi_module_fixture(&test_dir);
-    let module_dir = multi_module_dir(&input);
-    copy_backup_module(&module_dir);
-    let work_dir = work_dir(&test_dir);
-    let manifest = successful_module_manifest(&input, &work_dir, &[]);
+    let manifest = backup_module_manifest("backup module copy", &[], |_| {});
     assert_backup_module_without_output(&manifest);
 }
 
@@ -829,31 +840,23 @@ fn write_module_nonutf_soname(source: &Path, target: &Path) {
 
 #[test]
 fn backup_copy_without_soname_requires_output() {
-    let test_dir = TestDir::new("conversion", "sonameless backup module");
-    let input = copy_multi_module_fixture(&test_dir);
-    let module_dir = multi_module_dir(&input);
-    let module = module_dir.join("lucia-module.prx");
-    write_module_without_soname(&module, &module);
-    copy_backup_module(&module_dir);
-    let work_dir = work_dir(&test_dir);
-    let manifest = successful_module_manifest(
-        &input,
-        &work_dir,
+    let manifest = backup_module_manifest(
+        "sonameless backup module",
         &[("LUCIA_STUB_CONVERT_BACKUP_MODULES", "1")],
+        |module_dir| {
+            let module = module_dir.join("lucia-module.prx");
+            write_module_without_soname(&module, &module);
+        },
     );
     assert_backup_module_with_output(&manifest);
 }
 
 #[test]
 fn backup_copy_with_nonutf_soname_is_recorded_without_requiring_output() {
-    let test_dir = TestDir::new("conversion", "nonutf soname backup module");
-    let input = copy_multi_module_fixture(&test_dir);
-    let module_dir = multi_module_dir(&input);
-    let module = module_dir.join("lucia-module.prx");
-    write_module_nonutf_soname(&module, &module);
-    copy_backup_module(&module_dir);
-    let work_dir = work_dir(&test_dir);
-    let manifest = successful_module_manifest(&input, &work_dir, &[]);
+    let manifest = backup_module_manifest("nonutf soname backup module", &[], |module_dir| {
+        let module = module_dir.join("lucia-module.prx");
+        write_module_nonutf_soname(&module, &module);
+    });
     assert_backup_module_without_output(&manifest);
 }
 
