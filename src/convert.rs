@@ -169,21 +169,30 @@ fn convert_prepared(
 }
 
 fn cleanup_conversion_artifacts(prepared: &PreparedConversion, preserve_module_outputs: bool) {
-    let _ = fs::remove_file(&prepared.lock_path);
     if artifact_entry_exists(&prepared.partial_output_path).unwrap_or(false) {
         let _ = fs::remove_file(&prepared.partial_output_path);
     }
-    if !preserve_module_outputs {
-        for module in &prepared.modules {
-            let _ = fs::remove_file(&module.output_path);
-        }
-        if let Ok(current_modules) =
-            discover_module_inputs(&prepared.input_path, &prepared.work_dir_path)
-        {
-            for module in current_modules {
-                let _ = fs::remove_file(&module.output_path);
-            }
-        }
+    cleanup_module_outputs(prepared, preserve_module_outputs);
+    let _ = fs::remove_file(&prepared.lock_path);
+}
+
+fn cleanup_module_outputs(prepared: &PreparedConversion, preserve_module_outputs: bool) {
+    if preserve_module_outputs {
+        return;
+    }
+    for module in &prepared.modules {
+        let _ = fs::remove_file(&module.output_path);
+    }
+    cleanup_current_module_outputs(prepared);
+}
+
+fn cleanup_current_module_outputs(prepared: &PreparedConversion) {
+    let Ok(current_modules) = discover_module_inputs(&prepared.input_path, &prepared.work_dir_path)
+    else {
+        return;
+    };
+    for module in current_modules {
+        let _ = fs::remove_file(&module.output_path);
     }
 }
 
