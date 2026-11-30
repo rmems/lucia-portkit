@@ -182,6 +182,7 @@ fn cleanup_conversion_artifacts(prepared: &PreparedConversion, preserve_module_o
 
 struct PreparedConversion {
     input_path: PathBuf,
+    work_dir_path: PathBuf,
     input_size_bytes: u64,
     backend_path: PathBuf,
     output_path: PathBuf,
@@ -254,6 +255,7 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
 
     Ok(PreparedConversion {
         input_path: validated.input_path,
+        work_dir_path: validated.work_dir_path,
         input_size_bytes: validated.input_size_bytes,
         backend_path,
         output_path: paths.output,
@@ -915,6 +917,37 @@ fn verify_conversion_inputs(prepared: &PreparedConversion, assessment: &mut Conv
             }
         }
     }
+    verify_module_snapshot(prepared, assessment);
+}
+
+fn verify_module_snapshot(prepared: &PreparedConversion, assessment: &mut ConversionAssessment) {
+    let current = match discover_module_inputs(&prepared.input_path, &prepared.work_dir_path) {
+        Ok(modules) => modules,
+        Err(error) => {
+            assessment.fail(
+                "module_input_rescan_failed",
+                format!("failed to re-scan module inputs after conversion: {error}"),
+            );
+            return;
+        }
+    };
+    if !same_module_snapshot(&prepared.modules, &current) {
+        assessment.fail(
+            "module_input_set_changed",
+            "module input set changed while conversion was running".to_owned(),
+        );
+    }
+}
+
+fn same_module_snapshot(before: &[PreparedModule], after: &[PreparedModule]) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(before, after)| {
+            before.input_path == after.input_path
+                && before.source_directory == after.source_directory
+                && before.input_hash == after.input_hash
+                && before.input_size_bytes == after.input_size_bytes
+                && before.output_required == after.output_required
+        })
 }
 
 fn assess_module_outputs(prepared: &PreparedConversion, assessment: &mut ConversionAssessment) {

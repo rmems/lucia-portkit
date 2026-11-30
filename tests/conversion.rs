@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::Duration;
 
 fn fixture_source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -756,4 +758,40 @@ fn backup_copy_without_soname_uses_module_names() {
     );
     let manifest = module_manifest(&work_dir);
     assert_backup_module_without_output(&manifest);
+}
+
+#[test]
+fn module_added_during_conversion_fails_closed() {
+    let test_dir = TestDir::new("conversion", "module added during conversion");
+    let input = copy_multi_module_fixture(&test_dir);
+    let module_dir = input
+        .parent()
+        .expect("input should have a parent")
+        .join("sce_module");
+    let source = module_dir.join("lucia-module.prx");
+    let target = module_dir.join("late-module.prx");
+    let work_dir = work_dir(&test_dir);
+    let lock = lock_path(&work_dir);
+    let copier = thread::spawn(move || {
+        for _ in 0..200 {
+            if lock.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock.exists(), "conversion lock should be created");
+        fs::copy(source, target).expect("late module should copy");
+    });
+    let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_SLEEP_MS", "500")]);
+    copier.join().expect("late module copier should finish");
+    assert_failed_process(
+        &output,
+        "module input set changed while conversion was running",
+    );
+    let manifest = module_manifest(&work_dir);
+    assert_eq!(
+        manifest["result"]["failure_kind"],
+        "module_input_set_changed"
+    );
+    assert!(!work_dir.join("lucia-module-root.converted.exe").exists());
 }

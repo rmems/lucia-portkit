@@ -326,8 +326,16 @@ mod tests {
         let program_header = 64;
         let memsz = program_header + 40;
         bytes[memsz..memsz + 8].copy_from_slice(&0x180_u64.to_le_bytes());
-        let path =
-            std::env::temp_dir().join(format!("lucia-elf-filesz-{}.prx", std::process::id()));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "lucia-elf-filesz-{}-{}.prx",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("system clock must be after Unix epoch")
+                    .as_nanos()
+            ));
         std::fs::write(&path, bytes).expect("patched fixture should write");
         let mut file = std::fs::File::open(&path).expect("patched fixture should open");
         let layout = elf_layout(&mut file).expect("fixture layout should parse");
