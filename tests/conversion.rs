@@ -647,14 +647,18 @@ fn module_layout_omits_skip_flag_and_records_module_provenance() {
 
 #[test]
 fn missing_module_output_fails_conversion_with_evidence() {
-    let test_dir = TestDir::new("conversion", "missing module output");
-    let input = copy_multi_module_fixture(&test_dir);
-    let work_dir = work_dir(&test_dir);
-    let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_OMIT_MODULE_OUTPUT", "1")]);
-    assert_failed_process(&output, "did not produce converted module");
-    let manifest = module_manifest(&work_dir);
+    let run = prepared_module_conversion(
+        "missing module output",
+        &[("LUCIA_STUB_OMIT_MODULE_OUTPUT", "1")],
+    );
+    assert_failed_process(&run.output, "did not produce converted module");
+    let manifest = module_manifest(&run.work_dir);
     assert_eq!(manifest["result"]["failure_kind"], "module_output_missing");
-    assert!(!work_dir.join("lucia-module-root.converted.exe").exists());
+    assert!(
+        !run.work_dir
+            .join("lucia-module-root.converted.exe")
+            .exists()
+    );
 }
 
 #[test]
@@ -684,24 +688,48 @@ fn elf_module_without_prx_extension_is_discovered() {
     );
 }
 
+struct ModuleConversionRun {
+    _test_dir: TestDir,
+    work_dir: PathBuf,
+    output: Output,
+}
+
+fn run_prepared_module_conversion(
+    test_name: &str,
+    envs: &[(&str, &str)],
+    prepare: impl FnOnce(&TestDir, &Path, &Path) -> io::Result<()>,
+) -> Option<ModuleConversionRun> {
+    let test_dir = TestDir::new("conversion", test_name);
+    let input = copy_multi_module_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    if let Err(error) = prepare(&test_dir, &input, &work_dir) {
+        eprintln!("skipping prepared conversion assertion: {error}");
+        return None;
+    }
+    let output = run_convert(&input, &work_dir, envs);
+    Some(ModuleConversionRun {
+        _test_dir: test_dir,
+        work_dir,
+        output,
+    })
+}
+
+fn prepared_module_conversion(test_name: &str, envs: &[(&str, &str)]) -> ModuleConversionRun {
+    run_prepared_module_conversion(test_name, envs, |_, _, _| Ok(()))
+        .expect("infallible conversion preparation")
+}
+
 #[cfg(windows)]
 fn assert_linked_module_preflight(
     test_name: &str,
     expected_stderr: &str,
     prepare: impl FnOnce(&TestDir, &Path, &Path) -> io::Result<()>,
 ) {
-    let test_dir = TestDir::new("conversion", test_name);
-    let input = copy_multi_module_fixture(&test_dir);
-    let work_dir = work_dir(&test_dir);
-    if let Err(error) = prepare(&test_dir, &input, &work_dir) {
-        eprintln!("skipping linked-artifact assertion; symlink creation unavailable: {error}");
+    let Some(run) = run_prepared_module_conversion(test_name, &[], prepare) else {
         return;
-    }
-
-    let output = run_convert(&input, &work_dir, &[]);
-
-    assert_preflight_rejected(&output, expected_stderr, &work_dir);
-    assert!(!stdout_path(&work_dir).exists());
+    };
+    assert_preflight_rejected(&run.output, expected_stderr, &run.work_dir);
+    assert!(!stdout_path(&run.work_dir).exists());
 }
 
 #[cfg(windows)]
@@ -774,21 +802,22 @@ fn backup_copy_is_recorded_without_requiring_output() {
 
 #[test]
 fn failed_conversion_rolls_back_generated_module_outputs() {
-    let test_dir = TestDir::new("conversion", "module rollback");
-    let input = copy_multi_module_fixture(&test_dir);
-    let work_dir = work_dir(&test_dir);
-    let output = run_convert(
-        &input,
-        &work_dir,
+    let run = prepared_module_conversion(
+        "module rollback",
         &[("LUCIA_STUB_CREATE_MANIFEST_COLLISION", "1")],
     );
-    assert_failed_process(&output, "failed to write conversion manifest");
-    let module_output = work_dir
+    assert_failed_process(&run.output, "failed to write conversion manifest");
+    let module_output = run
+        .work_dir
         .join("app0")
         .join("sce_module")
         .join("lucia-module.prx.guest.prx");
     assert!(!module_output.exists());
-    assert!(!work_dir.join("lucia-module-root.converted.exe").exists());
+    assert!(
+        !run.work_dir
+            .join("lucia-module-root.converted.exe")
+            .exists()
+    );
 }
 
 fn backup_module(manifest: &Value) -> &Value {
@@ -862,34 +891,24 @@ fn backup_copy_with_nonutf_soname_is_recorded_without_requiring_output() {
 
 #[test]
 fn rollback_scan_failure_is_reported_and_lock_is_retained() {
-    let test_dir = TestDir::new("conversion", "module rollback scan failure");
-    let input = copy_multi_module_fixture(&test_dir);
-    let work_dir = work_dir(&test_dir);
-    let output = run_convert(
-        &input,
-        &work_dir,
+    let run = prepared_module_conversion(
+        "module rollback scan failure",
         &[("LUCIA_STUB_REPLACE_MODULE_OUTPUT_DIRECTORY", "1")],
     );
-
-    assert_failed_process(&output, "rollback incomplete");
-    let manifest = module_manifest(&work_dir);
+    assert_failed_process(&run.output, "rollback incomplete");
+    let manifest = module_manifest(&run.work_dir);
     assert_eq!(manifest["result"]["failure_kind"], "module_output_missing");
-    assert!(lock_path(&work_dir).exists());
+    assert!(lock_path(&run.work_dir).exists());
 }
 
 #[test]
 fn rollback_removal_failure_is_reported_and_lock_is_retained() {
-    let test_dir = TestDir::new("conversion", "module rollback removal failure");
-    let input = copy_multi_module_fixture(&test_dir);
-    let work_dir = work_dir(&test_dir);
-    let output = run_convert(
-        &input,
-        &work_dir,
+    let run = prepared_module_conversion(
+        "module rollback removal failure",
         &[("LUCIA_STUB_MODULE_OUTPUT_IS_DIRECTORY", "1")],
     );
-
-    assert_failed_process(&output, "failed to remove module output artifact");
-    assert!(lock_path(&work_dir).exists());
+    assert_failed_process(&run.output, "failed to remove module output artifact");
+    assert!(lock_path(&run.work_dir).exists());
 }
 
 #[test]

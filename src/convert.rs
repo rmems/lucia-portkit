@@ -8,7 +8,7 @@ use crate::module_layout::{PreparedModule, discover_module_inputs, module_output
 use crate::process::{ProcessCaptureConfig, ProcessCaptureOutcome, run_process_capture};
 use crate::validate::validate_paths;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
@@ -66,7 +66,7 @@ struct BackendProvenance {
     stub: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ArtifactProvenance {
     path: String,
     sha256: Option<String>,
@@ -138,13 +138,20 @@ fn convert_prepared(
     }
 
     let partial_inspection = inspect_artifact(&prepared.partial_output_path);
-    assess_conversion_artifacts(&prepared, &partial_inspection, &mut assessment);
+    let module_output_inspections =
+        assess_conversion_artifacts(&prepared, &partial_inspection, &mut assessment);
 
     let output_inspection = inspect_artifact(&prepared.output_path);
     assessment.elapsed_ms = elapsed_millis(started.elapsed());
     assessment.success = assessment.failure_kind.is_none();
     let success = assessment.success;
-    let manifest = build_conversion_manifest(options, &prepared, &assessment, output_inspection);
+    let manifest = build_conversion_manifest(
+        options,
+        &prepared,
+        &assessment,
+        output_inspection,
+        &module_output_inspections,
+    );
     let result =
         write_manifest_json(&prepared.manifest_path, &manifest).map(|()| ConversionOutcome {
             success,
@@ -168,16 +175,18 @@ fn assess_conversion_artifacts(
     prepared: &PreparedConversion,
     partial_inspection: &ArtifactInspection,
     assessment: &mut ConversionAssessment,
-) {
+) -> HashMap<PathBuf, ArtifactInspection> {
+    let mut module_output_inspections = HashMap::new();
     if assessment.failure_kind.is_none() {
         assess_output_artifact(partial_inspection, assessment);
     }
     if assessment.failure_kind.is_none() {
-        assess_module_outputs(prepared, assessment);
+        module_output_inspections = assess_module_outputs(prepared, assessment);
     }
     if assessment.failure_kind.is_none() {
         publish_output_artifact(prepared, partial_inspection, assessment);
     }
+    module_output_inspections
 }
 
 fn cleanup_conversion_artifacts(
@@ -890,22 +899,31 @@ fn same_module_snapshot(before: &[PreparedModule], after: &[PreparedModule]) -> 
         })
 }
 
-fn assess_module_outputs(prepared: &PreparedConversion, assessment: &mut ConversionAssessment) {
+fn assess_module_outputs(
+    prepared: &PreparedConversion,
+    assessment: &mut ConversionAssessment,
+) -> HashMap<PathBuf, ArtifactInspection> {
+    let mut inspections = HashMap::new();
     for module in prepared
         .modules
         .iter()
         .filter(|module| module.output_required)
     {
-        if let Some((failure_kind, message)) = module_output_problem(module) {
+        let inspection = inspect_artifact(&module.output_path);
+        if let Some((failure_kind, message)) = module_output_problem(module, &inspection) {
             assessment.fail(failure_kind, message);
-            return;
+            return inspections;
         }
+        inspections.insert(module.output_path.clone(), inspection);
     }
     assess_unexpected_module_output(prepared, assessment);
+    inspections
 }
 
-fn module_output_problem(module: &PreparedModule) -> Option<(&'static str, String)> {
-    let inspection = inspect_artifact(&module.output_path);
+fn module_output_problem(
+    module: &PreparedModule,
+    inspection: &ArtifactInspection,
+) -> Option<(&'static str, String)> {
     match inspection.provenance.size_bytes {
         Some(0) => Some((
             "module_output_empty",
@@ -916,7 +934,7 @@ fn module_output_problem(module: &PreparedModule) -> Option<(&'static str, Strin
         )),
         Some(_) if inspection.provenance.sha256.is_none() => Some((
             "module_output_hash_failed",
-            inspection.hash_error.unwrap_or_else(|| {
+            inspection.hash_error.clone().unwrap_or_else(|| {
                 format!(
                     "backend exited successfully but converted module '{}' could not be hashed",
                     module.output_path.display()
@@ -1037,6 +1055,7 @@ fn build_conversion_manifest(
     prepared: &PreparedConversion,
     assessment: &ConversionAssessment,
     output_inspection: ArtifactInspection,
+    module_output_inspections: &HashMap<PathBuf, ArtifactInspection>,
 ) -> ConversionManifest {
     ConversionManifest {
         schema_version: 3,
@@ -1055,7 +1074,11 @@ fn build_conversion_manifest(
             sha256: Some(prepared.input_hash.clone()),
             size_bytes: Some(prepared.input_size_bytes),
         },
-        modules: prepared.modules.iter().map(module_provenance).collect(),
+        modules: prepared
+            .modules
+            .iter()
+            .map(|module| module_provenance(module, module_output_inspections))
+            .collect(),
         output: output_inspection.provenance,
         command: CommandProvenance {
             program: prepared.backend_path.to_string_lossy().into_owned(),
@@ -1095,7 +1118,10 @@ fn build_conversion_manifest(
     }
 }
 
-fn module_provenance(module: &PreparedModule) -> ModuleProvenance {
+fn module_provenance(
+    module: &PreparedModule,
+    inspections: &HashMap<PathBuf, ArtifactInspection>,
+) -> ModuleProvenance {
     ModuleProvenance {
         input: ArtifactProvenance {
             path: module.input_path.to_string_lossy().into_owned(),
@@ -1103,8 +1129,22 @@ fn module_provenance(module: &PreparedModule) -> ModuleProvenance {
             size_bytes: Some(module.input_size_bytes),
         },
         source_directory: module.source_directory.clone(),
-        output: inspect_artifact(&module.output_path).provenance,
+        output: module_output_provenance(module, inspections),
     }
+}
+
+fn module_output_provenance(
+    module: &PreparedModule,
+    inspections: &HashMap<PathBuf, ArtifactInspection>,
+) -> ArtifactProvenance {
+    inspections
+        .get(&module.output_path)
+        .map(|inspection| inspection.provenance.clone())
+        .unwrap_or_else(|| ArtifactProvenance {
+            path: module.output_path.to_string_lossy().into_owned(),
+            sha256: None,
+            size_bytes: None,
+        })
 }
 
 fn write_manifest_json(path: &Path, manifest: &ConversionManifest) -> Result<(), String> {
@@ -1139,6 +1179,7 @@ fn prepare_backend_path(backend: &Path) -> Result<PathBuf, String> {
     })
 }
 
+#[derive(Clone)]
 struct ArtifactInspection {
     provenance: ArtifactProvenance,
     hash_error: Option<String>,
