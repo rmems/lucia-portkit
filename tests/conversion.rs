@@ -732,21 +732,28 @@ fn assert_backup_module_without_output(manifest: &Value) {
     assert!(backup["output"]["sha256"].is_null());
 }
 
-fn write_module_export_without_soname(source: &Path, target: &Path) {
+fn assert_backup_module_with_output(manifest: &Value) {
+    let modules = manifest["modules"].as_array().expect("modules array");
+    assert_eq!(modules.len(), 2);
+    let backup = modules
+        .iter()
+        .find(|module| {
+            module["input"]["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(".esbak"))
+        })
+        .expect("backup module provenance");
+    assert!(backup["output"]["sha256"].is_string());
+}
+
+fn write_module_without_soname(source: &Path, target: &Path) {
     let mut bytes = fs::read(source).expect("module fixture should be readable");
     let dynamic_offset = 0x600;
     for index in 0..16 {
         let entry = dynamic_offset + index * 16;
         let tag = u64::from_le_bytes(bytes[entry..entry + 8].try_into().expect("tag"));
         if tag == 14 {
-            let string_offset = u64::from_le_bytes(
-                bytes[entry + 8..entry + 16]
-                    .try_into()
-                    .expect("SONAME offset"),
-            );
-            bytes[entry..entry + 8].copy_from_slice(&0x6100_0043_u64.to_le_bytes());
-            bytes[entry + 8..entry + 16]
-                .copy_from_slice(&((1_u64 << 48) | string_offset).to_le_bytes());
+            bytes[entry..entry + 8].copy_from_slice(&0x6fff_0000_u64.to_le_bytes());
             fs::write(target, bytes).expect("patched module should write");
             return;
         }
@@ -755,7 +762,7 @@ fn write_module_export_without_soname(source: &Path, target: &Path) {
 }
 
 #[test]
-fn backup_copy_without_soname_uses_module_names() {
+fn backup_copy_without_soname_requires_output() {
     let test_dir = TestDir::new("conversion", "sonameless backup module");
     let input = copy_multi_module_fixture(&test_dir);
     let module_dir = input
@@ -763,18 +770,22 @@ fn backup_copy_without_soname_uses_module_names() {
         .expect("input should have a parent")
         .join("sce_module");
     let module = module_dir.join("lucia-module.prx");
-    write_module_export_without_soname(&module, &module);
+    write_module_without_soname(&module, &module);
     fs::copy(&module, module_dir.join("lucia-module.prx.esbak"))
         .expect("backup module should copy");
     let work_dir = work_dir(&test_dir);
-    let output = run_convert(&input, &work_dir, &[]);
+    let output = run_convert(
+        &input,
+        &work_dir,
+        &[("LUCIA_STUB_CONVERT_BACKUP_MODULES", "1")],
+    );
     assert!(
         output.status.success(),
         "expected success; stderr: {}",
         stderr_text(&output)
     );
     let manifest = module_manifest(&work_dir);
-    assert_backup_module_without_output(&manifest);
+    assert_backup_module_with_output(&manifest);
 }
 
 #[test]

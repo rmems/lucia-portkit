@@ -154,9 +154,9 @@ fn write_module_output(
 }
 
 fn should_skip_module_file(file_name: &str, path: &std::path::Path) -> std::io::Result<bool> {
-    if [".guest.prx", ".esbak", ".prxbak"]
-        .iter()
-        .any(|suffix| file_name.ends_with(suffix))
+    if file_name.ends_with(".guest.prx")
+        || (file_name.ends_with(".esbak") || file_name.ends_with(".prxbak"))
+            && env::var_os("LUCIA_STUB_CONVERT_BACKUP_MODULES").is_none()
     {
         return Ok(true);
     }

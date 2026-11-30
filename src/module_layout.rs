@@ -175,10 +175,10 @@ fn is_backup_copy(candidate: &ModuleCandidate, candidates: &[ModuleCandidate]) -
 }
 
 fn same_module_identity(left: &ElfModuleIdentity, right: &ElfModuleIdentity) -> bool {
-    if left.soname.is_some() || right.soname.is_some() {
-        return left.soname == right.soname;
+    match (&left.soname, &right.soname) {
+        (Some(left), Some(right)) => !left.is_empty() && left == right,
+        _ => false,
     }
-    !left.module_names.is_empty() && left.module_names == right.module_names
 }
 
 fn prepare_module(

@@ -13,8 +13,6 @@ const PT_DYNAMIC: u32 = 2;
 const DT_STRTAB: u64 = 5;
 const DT_STRSZ: u64 = 10;
 const DT_SONAME: u64 = 14;
-const DT_SCE_MODULE_EXPORT: u64 = 0x6100_000d;
-const DT_SCE_MODULE_EXPORT_COMPAT: u64 = 0x6100_0043;
 
 struct LoadSegment {
     offset: u64,
@@ -45,7 +43,6 @@ struct DynamicStringReferences {
     string_table_address: u64,
     string_table_size: u64,
     soname_offset: Option<u64>,
-    module_export_offsets: Vec<u64>,
 }
 
 struct DynamicStringTable {
@@ -66,13 +63,11 @@ struct DynamicStringReferencesBuilder {
     string_table_address: Option<u64>,
     string_table_size: Option<u64>,
     soname_offset: Option<u64>,
-    module_export_offsets: Vec<u64>,
 }
 
 #[derive(Default)]
 pub(crate) struct ElfModuleIdentity {
     pub(crate) soname: Option<String>,
-    pub(crate) module_names: Vec<String>,
 }
 
 pub(crate) fn is_elf_file(path: &Path) -> io::Result<bool> {
@@ -94,11 +89,7 @@ pub(crate) fn elf_module_identity(path: &Path) -> Option<ElfModuleIdentity> {
         size: references.string_table_size,
     };
     let soname = read_optional_soname(&mut file, &string_table, &references)?;
-    let module_names = read_module_names(&mut file, &string_table, &references)?;
-    Some(ElfModuleIdentity {
-        soname,
-        module_names,
-    })
+    Some(ElfModuleIdentity { soname })
 }
 
 fn read_optional_soname(
@@ -110,18 +101,6 @@ fn read_optional_soname(
         Some(offset) => string_table.read_string(file, offset).map(Some),
         None => Some(None),
     }
-}
-
-fn read_module_names(
-    file: &mut File,
-    string_table: &DynamicStringTable,
-    references: &DynamicStringReferences,
-) -> Option<Vec<String>> {
-    references
-        .module_export_offsets
-        .iter()
-        .map(|value| string_table.read_string(file, value & 0xffff_ffff))
-        .collect()
 }
 
 fn elf_layout(file: &mut File) -> Option<ElfLayout> {
@@ -232,9 +211,6 @@ impl DynamicStringReferencesBuilder {
             DT_STRTAB => self.string_table_address = Some(entry.value),
             DT_STRSZ => self.string_table_size = Some(entry.value),
             DT_SONAME => self.soname_offset = Some(entry.value),
-            DT_SCE_MODULE_EXPORT | DT_SCE_MODULE_EXPORT_COMPAT => {
-                self.module_export_offsets.push(entry.value);
-            }
             _ => {}
         }
     }
@@ -244,7 +220,6 @@ impl DynamicStringReferencesBuilder {
             string_table_address: self.string_table_address?,
             string_table_size: self.string_table_size?,
             soname_offset: self.soname_offset,
-            module_export_offsets: self.module_export_offsets,
         })
     }
 }
@@ -374,6 +349,5 @@ mod tests {
         assert!(is_elf_file(&module).expect("fixture should be readable"));
         let identity = elf_module_identity(&module).expect("fixture identity should parse");
         assert_eq!(identity.soname.as_deref(), Some("lucia-module.prx"));
-        assert!(identity.module_names.is_empty());
     }
 }
