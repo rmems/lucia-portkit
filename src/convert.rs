@@ -289,10 +289,19 @@ fn discover_module_inputs(input: &Path, work_dir: &Path) -> Result<Vec<PreparedM
     let mut modules = Vec::new();
     for directory_name in MODULE_DIRECTORY_NAMES {
         let directory = input_directory.join(directory_name);
-        if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
-            continue;
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {
+                modules.extend(read_module_directory(&directory, directory_name, work_dir)?)
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "failed to inspect module directory '{}': {error}",
+                    directory.display()
+                ));
+            }
         }
-        modules.extend(read_module_directory(&directory, directory_name, work_dir)?);
     }
     Ok(modules)
 }
@@ -903,7 +912,9 @@ fn verify_conversion_inputs(prepared: &PreparedConversion, assessment: &mut Conv
             "input_changed",
             "input file changed while conversion was running".to_owned(),
         );
-    } else if current_backend_hash != prepared.backend_hash {
+        return;
+    }
+    if current_backend_hash != prepared.backend_hash {
         assessment.fail(
             "backend_changed",
             "backend executable changed while conversion was running".to_owned(),
@@ -975,15 +986,40 @@ fn assess_module_outputs(prepared: &PreparedConversion, assessment: &mut Convers
         .filter(|module| module.output_required)
     {
         let inspection = inspect_artifact(&module.output_path);
-        if inspection.provenance.sha256.is_none() {
-            assessment.fail(
-                "module_output_missing",
-                format!(
-                    "backend exited successfully but did not produce converted module '{}'",
-                    module.output_path.display()
-                ),
-            );
-            return;
+        match inspection.provenance.size_bytes {
+            Some(0) => {
+                assessment.fail(
+                    "module_output_empty",
+                    format!(
+                        "backend exited successfully but produced an empty converted module '{}'",
+                        module.output_path.display()
+                    ),
+                );
+                return;
+            }
+            Some(_) if inspection.provenance.sha256.is_none() => {
+                assessment.fail(
+                    "module_output_hash_failed",
+                    inspection.hash_error.clone().unwrap_or_else(|| {
+                        format!(
+                            "backend exited successfully but converted module '{}' could not be hashed",
+                            module.output_path.display()
+                        )
+                    }),
+                );
+                return;
+            }
+            Some(_) => {}
+            None => {
+                assessment.fail(
+                    "module_output_missing",
+                    format!(
+                        "backend exited successfully but did not produce converted module '{}'",
+                        module.output_path.display()
+                    ),
+                );
+                return;
+            }
         }
     }
     if let Some(output_path) = unexpected_module_output(prepared) {
