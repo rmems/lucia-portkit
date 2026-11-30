@@ -747,7 +747,7 @@ fn linked_module_output_file_is_rejected_before_launching_the_backend() {
             fs::write(&external_target, b"external output")?;
             let output_dir = work_dir.join("app0").join("sce_module");
             fs::create_dir_all(&output_dir)?;
-            std::os::windows::fs::symlink_file(&external_target, output_dir.join("stale.guest.prx"))
+            std::os::windows::fs::symlink_file(&external_target, output_dir.join("stale.GUEST.PRX"))
         },
     );
 }

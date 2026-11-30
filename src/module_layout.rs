@@ -121,6 +121,17 @@ fn encoded_file_name(file_name: &OsString) -> &[u8] {
     file_name.as_os_str().as_encoded_bytes()
 }
 
+fn has_module_output_suffix(file_name: &OsString) -> bool {
+    let bytes = encoded_file_name(file_name);
+    let suffix = b".guest.prx";
+    if cfg!(windows) {
+        bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    } else {
+        bytes.ends_with(suffix)
+    }
+}
+
 fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidate>, String> {
     let input_path = entry.path();
     let metadata = fs::symlink_metadata(&input_path).map_err(|error| {
@@ -139,7 +150,7 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
         return Ok(None);
     }
     let file_name = entry.file_name();
-    if encoded_file_name(&file_name).ends_with(b".guest.prx")
+    if has_module_output_suffix(&file_name)
         || !is_elf_file(&input_path).map_err(|error| {
             format!(
                 "failed to read module artifact '{}': {error}",
@@ -261,7 +272,5 @@ fn read_module_output_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn module_output_file(entry: &fs::DirEntry) -> Option<PathBuf> {
-    encoded_file_name(&entry.file_name())
-        .ends_with(b".guest.prx")
-        .then(|| entry.path())
+    has_module_output_suffix(&entry.file_name()).then(|| entry.path())
 }
