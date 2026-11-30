@@ -1067,60 +1067,111 @@ fn build_conversion_manifest(
         schema_version: 3,
         generated_at_unix_seconds: unix_seconds(),
         lucia_version: env!("CARGO_PKG_VERSION"),
-        backend: BackendProvenance {
-            kind: "anyps5-relinker",
-            expected_revision: options.backend_revision.clone(),
-            reported_revision: assessment.reported_revision.clone(),
-            executable_path: prepared.backend_path.to_string_lossy().into_owned(),
-            executable_sha256: Some(prepared.backend_hash.clone()),
-            stub: options.stub_backend,
-        },
-        input: ArtifactProvenance {
-            path: prepared.input_path.to_string_lossy().into_owned(),
-            sha256: Some(prepared.input_hash.clone()),
-            size_bytes: Some(prepared.input_size_bytes),
-        },
-        modules: prepared
-            .modules
-            .iter()
-            .map(|module| module_provenance(module, &module_output_inspections))
-            .collect(),
+        backend: backend_provenance(options, prepared, assessment),
+        input: input_provenance(prepared),
+        modules: module_provenances(prepared, &module_output_inspections),
         output: output_inspection.provenance,
-        command: CommandProvenance {
-            program: prepared.backend_path.to_string_lossy().into_owned(),
-            args: prepared
-                .conversion_args
-                .iter()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect(),
-            uses_shell: false,
+        command: command_provenance(prepared),
+        timeouts: timeout_provenance(options),
+        logs: log_provenance(prepared),
+        publication: publication_provenance(prepared),
+        result: result_provenance(assessment),
+    }
+}
+
+fn backend_provenance(
+    options: &ConvertOptions,
+    prepared: &PreparedConversion,
+    assessment: &ConversionAssessment,
+) -> BackendProvenance {
+    BackendProvenance {
+        kind: "anyps5-relinker",
+        expected_revision: options.backend_revision.clone(),
+        reported_revision: assessment.reported_revision.clone(),
+        executable_path: prepared.backend_path.to_string_lossy().into_owned(),
+        executable_sha256: Some(prepared.backend_hash.clone()),
+        stub: options.stub_backend,
+    }
+}
+
+fn artifact_provenance(
+    path: &Path,
+    sha256: Option<String>,
+    size_bytes: Option<u64>,
+) -> ArtifactProvenance {
+    ArtifactProvenance {
+        path: path.to_string_lossy().into_owned(),
+        sha256,
+        size_bytes,
+    }
+}
+
+fn input_provenance(prepared: &PreparedConversion) -> ArtifactProvenance {
+    artifact_provenance(
+        &prepared.input_path,
+        Some(prepared.input_hash.clone()),
+        Some(prepared.input_size_bytes),
+    )
+}
+
+fn module_provenances(
+    prepared: &PreparedConversion,
+    inspections: &HashMap<PathBuf, ArtifactInspection>,
+) -> Vec<ModuleProvenance> {
+    prepared
+        .modules
+        .iter()
+        .map(|module| module_provenance(module, inspections))
+        .collect()
+}
+
+fn command_provenance(prepared: &PreparedConversion) -> CommandProvenance {
+    CommandProvenance {
+        program: prepared.backend_path.to_string_lossy().into_owned(),
+        args: prepared
+            .conversion_args
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect(),
+        uses_shell: false,
+    }
+}
+
+fn timeout_provenance(options: &ConvertOptions) -> TimeoutProvenance {
+    TimeoutProvenance {
+        version_seconds: options.version_timeout_seconds,
+        conversion_seconds: options.conversion_timeout_seconds,
+    }
+}
+
+fn log_provenance(prepared: &PreparedConversion) -> LogProvenance {
+    LogProvenance {
+        stdout_path: prepared.stdout_path.to_string_lossy().into_owned(),
+        stderr_path: prepared.stderr_path.to_string_lossy().into_owned(),
+        capture: "streamed",
+        diagnostic_prefix_bytes: LOG_DIAGNOSTIC_PREFIX_BYTES,
+    }
+}
+
+fn publication_provenance(prepared: &PreparedConversion) -> PublicationProvenance {
+    PublicationProvenance {
+        temporary_path: prepared.partial_output_path.to_string_lossy().into_owned(),
+        mode: "atomic_no_clobber_fail_closed",
+    }
+}
+
+fn result_provenance(assessment: &ConversionAssessment) -> ResultProvenance {
+    ResultProvenance {
+        status: if assessment.success {
+            "success"
+        } else {
+            "failure"
         },
-        timeouts: TimeoutProvenance {
-            version_seconds: options.version_timeout_seconds,
-            conversion_seconds: options.conversion_timeout_seconds,
-        },
-        logs: LogProvenance {
-            stdout_path: prepared.stdout_path.to_string_lossy().into_owned(),
-            stderr_path: prepared.stderr_path.to_string_lossy().into_owned(),
-            capture: "streamed",
-            diagnostic_prefix_bytes: LOG_DIAGNOSTIC_PREFIX_BYTES,
-        },
-        publication: PublicationProvenance {
-            temporary_path: prepared.partial_output_path.to_string_lossy().into_owned(),
-            mode: "atomic_no_clobber_fail_closed",
-        },
-        result: ResultProvenance {
-            status: if assessment.success {
-                "success"
-            } else {
-                "failure"
-            },
-            failure_kind: assessment.failure_kind.clone(),
-            exit_code: assessment.exit_code,
-            timed_out: assessment.timed_out,
-            elapsed_ms: assessment.elapsed_ms,
-            message: assessment.message.clone(),
-        },
+        failure_kind: assessment.failure_kind.clone(),
+        exit_code: assessment.exit_code,
+        timed_out: assessment.timed_out,
+        elapsed_ms: assessment.elapsed_ms,
+        message: assessment.message.clone(),
     }
 }
 
@@ -1129,11 +1180,11 @@ fn module_provenance(
     inspections: &HashMap<PathBuf, ArtifactInspection>,
 ) -> ModuleProvenance {
     ModuleProvenance {
-        input: ArtifactProvenance {
-            path: module.input_path.to_string_lossy().into_owned(),
-            sha256: Some(module.input_hash.clone()),
-            size_bytes: Some(module.input_size_bytes),
-        },
+        input: artifact_provenance(
+            &module.input_path,
+            Some(module.input_hash.clone()),
+            Some(module.input_size_bytes),
+        ),
         source_directory: module.source_directory.clone(),
         output: module_output_provenance(module, inspections),
     }
@@ -1146,11 +1197,7 @@ fn module_output_provenance(
     inspections
         .get(&module.output_path)
         .map(|inspection| inspection.provenance.clone())
-        .unwrap_or_else(|| ArtifactProvenance {
-            path: module.output_path.to_string_lossy().into_owned(),
-            sha256: None,
-            size_bytes: None,
-        })
+        .unwrap_or_else(|| artifact_provenance(&module.output_path, None, None))
 }
 
 fn write_manifest_json(path: &Path, manifest: &ConversionManifest) -> Result<(), String> {
