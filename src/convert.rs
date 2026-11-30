@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::elf::{ElfModuleIdentity, elf_module_identity, is_elf_file};
 use crate::evidence::{
     artifact_entry_exists, artifact_stem, create_new_file, elapsed_millis, sha256_file,
     summarize_output, unix_seconds, write_new_file,
 };
-use crate::module_layout::{MODULE_DIRECTORY_NAMES, module_output_files};
+use crate::module_layout::{PreparedModule, discover_module_inputs, module_output_files};
 use crate::process::{ProcessCaptureConfig, ProcessCaptureOutcome, run_process_capture};
 use crate::validate::validate_paths;
 use serde::Serialize;
@@ -185,8 +184,10 @@ fn cleanup_module_outputs(prepared: &PreparedConversion, preserve_module_outputs
     for module in &prepared.modules {
         let _ = fs::remove_file(&module.output_path);
     }
-    for output_path in module_output_files(&prepared.work_dir_path) {
-        let _ = fs::remove_file(output_path);
+    if let Ok(output_paths) = module_output_files(&prepared.work_dir_path) {
+        for output_path in output_paths {
+            let _ = fs::remove_file(output_path);
+        }
     }
 }
 
@@ -205,23 +206,6 @@ struct PreparedConversion {
     backend_hash: String,
     conversion_args: Vec<OsString>,
     modules: Vec<PreparedModule>,
-}
-
-struct PreparedModule {
-    input_path: PathBuf,
-    output_path: PathBuf,
-    source_directory: String,
-    input_hash: String,
-    input_size_bytes: u64,
-    output_required: bool,
-}
-
-struct ModuleCandidate {
-    input_path: PathBuf,
-    file_name: String,
-    input_hash: String,
-    input_size_bytes: u64,
-    identity: ElfModuleIdentity,
 }
 
 struct ConversionPaths {
@@ -245,12 +229,12 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
         .map_err(|error| format!("failed to hash input: {error}"))?;
     let backend_hash = sha256_file(&backend_path)
         .map_err(|error| format!("failed to hash backend executable: {error}"))?;
+    create_conversion_lock(&paths.lock, &stem)?;
     let modules = discover_module_inputs(&validated.input_path, &validated.work_dir_path)?;
     for module in &modules {
         reject_existing_conversion_artifact(&module.output_path)?;
     }
     reject_preexisting_module_outputs(&validated.work_dir_path)?;
-    create_conversion_lock(&paths.lock, &stem)?;
     verify_publication_support(&paths, &stem)?;
     create_conversion_logs(&paths)?;
 
@@ -282,148 +266,8 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
     })
 }
 
-fn discover_module_inputs(input: &Path, work_dir: &Path) -> Result<Vec<PreparedModule>, String> {
-    let Some(input_directory) = input.parent() else {
-        return Ok(Vec::new());
-    };
-    let mut modules = Vec::new();
-    for directory_name in MODULE_DIRECTORY_NAMES {
-        let directory = input_directory.join(directory_name);
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.is_dir() => {
-                modules.extend(read_module_directory(&directory, directory_name, work_dir)?)
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "failed to inspect module directory '{}': {error}",
-                    directory.display()
-                ));
-            }
-        }
-    }
-    Ok(modules)
-}
-
-fn read_module_directory(
-    directory: &Path,
-    directory_name: &str,
-    work_dir: &Path,
-) -> Result<Vec<PreparedModule>, String> {
-    let mut entries = fs::read_dir(directory)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(|error| {
-            format!(
-                "failed to read module directory '{}': {error}",
-                directory.display()
-            )
-        })?;
-    entries.sort_by_key(fs::DirEntry::file_name);
-    let mut candidates = Vec::new();
-    for entry in entries {
-        if let Some(candidate) = inspect_module_candidate(entry)? {
-            candidates.push(candidate);
-        }
-    }
-    Ok(candidates
-        .iter()
-        .map(|candidate| {
-            prepare_module(
-                candidate,
-                directory_name,
-                work_dir,
-                !is_backup_copy(candidate, &candidates),
-            )
-        })
-        .collect())
-}
-
-fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidate>, String> {
-    if !entry
-        .file_type()
-        .map_err(|error| {
-            format!(
-                "failed to inspect module artifact '{}': {error}",
-                entry.path().display()
-            )
-        })?
-        .is_file()
-    {
-        return Ok(None);
-    }
-    let input_path = entry.path();
-    let file_name = entry.file_name().to_string_lossy().into_owned();
-    if file_name.ends_with(".guest.prx")
-        || !is_elf_file(&input_path).map_err(|error| {
-            format!(
-                "failed to read module artifact '{}': {error}",
-                input_path.display()
-            )
-        })?
-    {
-        return Ok(None);
-    }
-    let input_hash = sha256_file(&input_path).map_err(|error| {
-        format!(
-            "failed to hash module artifact '{}': {error}",
-            input_path.display()
-        )
-    })?;
-    let input_size_bytes = entry
-        .metadata()
-        .map_err(|error| {
-            format!(
-                "failed to inspect module artifact '{}': {error}",
-                input_path.display()
-            )
-        })?
-        .len();
-    Ok(Some(ModuleCandidate {
-        identity: elf_module_identity(&input_path).unwrap_or_default(),
-        input_path,
-        file_name,
-        input_hash,
-        input_size_bytes,
-    }))
-}
-
-fn is_backup_copy(candidate: &ModuleCandidate, candidates: &[ModuleCandidate]) -> bool {
-    candidates.iter().any(|other| {
-        other.file_name != candidate.file_name
-            && candidate.file_name.starts_with(&other.file_name)
-            && same_module_identity(&candidate.identity, &other.identity)
-    })
-}
-
-fn same_module_identity(left: &ElfModuleIdentity, right: &ElfModuleIdentity) -> bool {
-    if left.soname.is_some() || right.soname.is_some() {
-        return left.soname == right.soname;
-    }
-    !left.module_names.is_empty() && left.module_names == right.module_names
-}
-
-fn prepare_module(
-    candidate: &ModuleCandidate,
-    directory_name: &str,
-    work_dir: &Path,
-    output_required: bool,
-) -> PreparedModule {
-    PreparedModule {
-        output_path: work_dir
-            .join("app0")
-            .join(directory_name)
-            .join(format!("{}.guest.prx", candidate.file_name)),
-        input_path: candidate.input_path.clone(),
-        source_directory: directory_name.to_owned(),
-        input_hash: candidate.input_hash.clone(),
-        input_size_bytes: candidate.input_size_bytes,
-        output_required,
-    }
-}
-
 fn reject_preexisting_module_outputs(work_dir: &Path) -> Result<(), String> {
-    for output_path in module_output_files(work_dir) {
+    for output_path in module_output_files(work_dir)? {
         reject_existing_conversion_artifact(&output_path)?;
     }
     Ok(())
@@ -1041,6 +885,7 @@ fn unexpected_module_output(prepared: &PreparedConversion) -> Option<PathBuf> {
         .map(|module| module.output_path.clone())
         .collect();
     module_output_files(&prepared.work_dir_path)
+        .unwrap_or_default()
         .into_iter()
         .find(|output_path| !expected_outputs.contains(output_path))
 }
