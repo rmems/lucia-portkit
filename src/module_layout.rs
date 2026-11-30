@@ -96,6 +96,10 @@ fn read_module_directory(
         .collect())
 }
 
+fn encoded_file_name(file_name: &OsString) -> &[u8] {
+    file_name.as_os_str().as_encoded_bytes()
+}
+
 fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidate>, String> {
     if !entry
         .file_type()
@@ -111,10 +115,7 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
     }
     let input_path = entry.path();
     let file_name = entry.file_name();
-    if file_name
-        .as_os_str()
-        .as_encoded_bytes()
-        .ends_with(b".guest.prx")
+    if encoded_file_name(&file_name).ends_with(b".guest.prx")
         || !is_elf_file(&input_path).map_err(|error| {
             format!(
                 "failed to read module artifact '{}': {error}",
@@ -151,11 +152,8 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
 fn is_backup_copy(candidate: &ModuleCandidate, candidates: &[ModuleCandidate]) -> bool {
     candidates.iter().any(|other| {
         other.file_name != candidate.file_name
-            && candidate
-                .file_name
-                .as_os_str()
-                .as_encoded_bytes()
-                .starts_with(other.file_name.as_os_str().as_encoded_bytes())
+            && encoded_file_name(&candidate.file_name)
+                .starts_with(encoded_file_name(&other.file_name))
             && same_module_identity(&candidate.identity, &other.identity)
     })
 }
@@ -240,10 +238,6 @@ fn module_output_file(entry: &fs::DirEntry) -> Result<Option<PathBuf>, String> {
             )
         })?
         .is_file();
-    let is_output = entry
-        .file_name()
-        .as_os_str()
-        .as_encoded_bytes()
-        .ends_with(b".guest.prx");
+    let is_output = encoded_file_name(&entry.file_name()).ends_with(b".guest.prx");
     Ok((is_file && is_output).then_some(path))
 }
