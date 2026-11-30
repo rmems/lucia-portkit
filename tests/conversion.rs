@@ -685,6 +685,34 @@ fn elf_module_without_prx_extension_is_discovered() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn linked_module_output_directory_is_rejected_before_launching_the_backend() {
+    let test_dir = TestDir::new("conversion", "linked module output");
+    let input = copy_multi_module_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let external_target = test_dir.path().join("external module output");
+    fs::create_dir_all(&external_target).expect("external target should exist");
+    let app0 = work_dir.join("app0");
+    fs::create_dir_all(&app0).expect("app0 should exist");
+    if let Err(error) = std::os::windows::fs::symlink_dir(&external_target, app0.join("sce_module"))
+    {
+        eprintln!("skipping linked-output assertion; symlink creation unavailable: {error}");
+        return;
+    }
+
+    let output = run_convert(&input, &work_dir, &[]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(&output).contains("must not be a symlink or junction"),
+        "unexpected stderr: {}",
+        stderr_text(&output)
+    );
+    assert!(!stdout_path(&work_dir).exists());
+    assert!(!manifest_path(&work_dir).exists());
+}
+
 #[test]
 fn backup_copy_is_recorded_without_requiring_output() {
     let test_dir = TestDir::new("conversion", "backup module copy");

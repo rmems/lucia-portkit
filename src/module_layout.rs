@@ -207,14 +207,31 @@ fn module_output_path(work_dir: &Path, directory_name: &str, file_name: &OsStrin
 }
 
 pub(crate) fn module_output_files(work_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let app0 = work_dir.join("app0");
+    reject_linked_output_directory(&app0)?;
     let mut outputs = Vec::new();
     for directory_name in MODULE_DIRECTORY_NAMES {
-        outputs.extend(read_module_output_files(
-            &work_dir.join("app0").join(directory_name),
-        )?);
+        let directory = app0.join(directory_name);
+        reject_linked_output_directory(&directory)?;
+        outputs.extend(read_module_output_files(&directory)?);
     }
     outputs.sort();
     Ok(outputs)
+}
+
+fn reject_linked_output_directory(directory: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if is_link_or_reparse_point(&metadata) => Err(format!(
+            "module output directory '{}' must not be a symlink or junction; use a real directory",
+            directory.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "failed to inspect module output directory '{}': {error}",
+            directory.display()
+        )),
+    }
 }
 
 fn read_module_output_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
