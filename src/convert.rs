@@ -352,7 +352,6 @@ fn verify_publication_support(paths: &ConversionPaths, stem: &str) -> Result<(),
         std::process::id()
     ));
     if let Err(error) = create_new_file(&probe_source) {
-        let _ = fs::remove_file(&paths.lock);
         return Err(format!(
             "failed to create publication capability probe '{}': {error}",
             probe_source.display()
@@ -361,18 +360,14 @@ fn verify_publication_support(paths: &ConversionPaths, stem: &str) -> Result<(),
     match move_file_no_replace(&probe_source, &probe_target) {
         Ok(()) => match fs::remove_file(&probe_target) {
             Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = fs::remove_file(&paths.lock);
-                Err(format!(
-                    "failed to remove publication capability probe '{}': {error}",
-                    probe_target.display()
-                ))
-            }
+            Err(error) => Err(format!(
+                "failed to remove publication capability probe '{}': {error}",
+                probe_target.display()
+            )),
         },
         Err(error) => {
             let _ = fs::remove_file(&probe_source);
             let _ = fs::remove_file(&probe_target);
-            let _ = fs::remove_file(&paths.lock);
             Err(format!(
                 "work directory '{}' does not support the no-clobber publication required for atomic conversion output: {error}",
                 paths
@@ -386,14 +381,12 @@ fn verify_publication_support(paths: &ConversionPaths, stem: &str) -> Result<(),
 
 fn create_conversion_logs(paths: &ConversionPaths) -> Result<(), String> {
     if let Err(error) = create_new_file(&paths.stdout) {
-        let _ = fs::remove_file(&paths.lock);
         return Err(format!(
             "failed to create conversion stdout log '{}': {error}",
             paths.stdout.display()
         ));
     }
     if let Err(error) = create_new_file(&paths.stderr) {
-        let _ = fs::remove_file(&paths.lock);
         let _ = fs::remove_file(&paths.stdout);
         return Err(format!(
             "failed to create conversion stderr log '{}': {error}",
