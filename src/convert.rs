@@ -2,19 +2,21 @@
 
 use crate::evidence::{
     artifact_entry_exists, artifact_stem, create_new_file, elapsed_millis, sha256_file,
-    summarize_output, unix_seconds, write_new_file,
+    write_new_file,
 };
 use crate::module_layout::{PreparedModule, discover_module_inputs, module_output_files};
-use crate::process::{ProcessCaptureConfig, ProcessCaptureOutcome, run_process_capture};
 use crate::validate::validate_paths;
+mod backend;
+mod manifest;
+
+use manifest::ConversionManifest;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub const DEFAULT_VERSION_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_CONVERSION_TIMEOUT_SECONDS: u64 = 3600;
@@ -40,81 +42,11 @@ pub struct ConversionOutcome {
     pub message: Option<String>,
 }
 
-#[derive(Serialize)]
-struct ConversionManifest {
-    schema_version: u32,
-    generated_at_unix_seconds: u64,
-    lucia_version: &'static str,
-    backend: BackendProvenance,
-    input: ArtifactProvenance,
-    modules: Vec<ModuleProvenance>,
-    output: ArtifactProvenance,
-    command: CommandProvenance,
-    timeouts: TimeoutProvenance,
-    logs: LogProvenance,
-    publication: PublicationProvenance,
-    result: ResultProvenance,
-}
-
-#[derive(Serialize)]
-struct BackendProvenance {
-    kind: &'static str,
-    expected_revision: String,
-    reported_revision: Option<String>,
-    executable_path: String,
-    executable_sha256: Option<String>,
-    stub: bool,
-}
-
 #[derive(Clone, Serialize)]
 struct ArtifactProvenance {
     path: String,
     sha256: Option<String>,
     size_bytes: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct ModuleProvenance {
-    input: ArtifactProvenance,
-    source_directory: String,
-    output: ArtifactProvenance,
-}
-
-#[derive(Serialize)]
-struct CommandProvenance {
-    program: String,
-    args: Vec<String>,
-    uses_shell: bool,
-}
-
-#[derive(Serialize)]
-struct TimeoutProvenance {
-    version_seconds: u64,
-    conversion_seconds: u64,
-}
-
-#[derive(Serialize)]
-struct LogProvenance {
-    stdout_path: String,
-    stderr_path: String,
-    capture: &'static str,
-    diagnostic_prefix_bytes: u64,
-}
-
-#[derive(Serialize)]
-struct PublicationProvenance {
-    temporary_path: String,
-    mode: &'static str,
-}
-
-#[derive(Serialize)]
-struct ResultProvenance {
-    status: &'static str,
-    failure_kind: Option<String>,
-    exit_code: Option<i32>,
-    timed_out: bool,
-    elapsed_ms: u64,
-    message: Option<String>,
 }
 
 pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
@@ -129,9 +61,9 @@ fn convert_prepared(
 ) -> Result<ConversionOutcome, String> {
     let started = Instant::now();
 
-    let mut assessment = probe_backend_revision(&prepared, options);
+    let mut assessment = backend::probe_backend_revision(&prepared, options);
     if assessment.failure_kind.is_none() {
-        run_backend_conversion(&prepared, options, &mut assessment);
+        backend::run_backend_conversion(&prepared, options, &mut assessment);
     }
     if assessment.failure_kind.is_none() {
         verify_conversion_inputs(&prepared, &mut assessment);
@@ -149,7 +81,8 @@ fn convert_prepared(
         output: output_inspection,
         modules: module_output_inspections,
     };
-    let manifest = build_conversion_manifest(options, &prepared, &assessment, artifact_evidence);
+    let manifest =
+        manifest::build_conversion_manifest(options, &prepared, &assessment, artifact_evidence);
     let result =
         write_manifest_json(&prepared.manifest_path, &manifest).map(|()| ConversionOutcome {
             success,
@@ -483,289 +416,6 @@ impl ConversionAssessment {
     }
 }
 
-fn probe_backend_revision(
-    prepared: &PreparedConversion,
-    options: &ConvertOptions,
-) -> ConversionAssessment {
-    let mut assessment = ConversionAssessment::default();
-    let args = [OsString::from("--version")];
-    let outcome = run_backend_process(
-        &prepared.backend_path,
-        &args,
-        Duration::from_secs(options.version_timeout_seconds),
-        BackendLogPaths {
-            stdout: &prepared.stdout_path,
-            stderr: &prepared.stderr_path,
-        },
-    );
-    assess_backend_outcome(
-        BackendOutcomeAssessment::new(
-            outcome,
-            VERSION_BACKEND_OUTCOME_LABELS,
-            options.version_timeout_seconds,
-        ),
-        &mut assessment,
-        |status, assessment| {
-            if status.success() {
-                assess_successful_version_probe(prepared, options, assessment);
-            } else {
-                assess_failed_version_status(prepared, status, assessment);
-            }
-        },
-    );
-    assessment
-}
-
-#[derive(Clone, Copy)]
-struct BackendOutcomeLabels {
-    process_description: &'static str,
-    timeout_kind: &'static str,
-    spawn_kind: &'static str,
-    wait_kind: &'static str,
-}
-
-const VERSION_BACKEND_OUTCOME_LABELS: BackendOutcomeLabels = BackendOutcomeLabels {
-    process_description: "backend --version",
-    timeout_kind: "backend_version_timeout",
-    spawn_kind: "backend_version_check_failed",
-    wait_kind: "backend_version_check_failed",
-};
-
-const CONVERSION_BACKEND_OUTCOME_LABELS: BackendOutcomeLabels = BackendOutcomeLabels {
-    process_description: "backend conversion process",
-    timeout_kind: "backend_conversion_timeout",
-    spawn_kind: "backend_spawn_failed",
-    wait_kind: "backend_wait_failed",
-};
-
-struct BackendOutcomeAssessment {
-    outcome: Result<ProcessCaptureOutcome, String>,
-    labels: BackendOutcomeLabels,
-    timeout_seconds: u64,
-}
-
-impl BackendOutcomeAssessment {
-    fn new(
-        outcome: Result<ProcessCaptureOutcome, String>,
-        labels: BackendOutcomeLabels,
-        timeout_seconds: u64,
-    ) -> Self {
-        Self {
-            outcome,
-            labels,
-            timeout_seconds,
-        }
-    }
-}
-
-fn assess_backend_outcome(
-    backend_outcome: BackendOutcomeAssessment,
-    assessment: &mut ConversionAssessment,
-    on_completed: impl FnOnce(ExitStatus, &mut ConversionAssessment),
-) {
-    let BackendOutcomeAssessment {
-        outcome,
-        labels,
-        timeout_seconds,
-    } = backend_outcome;
-    match outcome {
-        Ok(ProcessCaptureOutcome::Completed { status }) => on_completed(status, assessment),
-        Ok(ProcessCaptureOutcome::Timeout { status }) => {
-            assess_probe_timeout(
-                assessment,
-                status,
-                labels.timeout_kind,
-                format!(
-                    "{} exceeded the {} second timeout and was terminated",
-                    labels.process_description, timeout_seconds
-                ),
-            );
-        }
-        Ok(ProcessCaptureOutcome::SpawnFailed { error }) => {
-            assessment.fail(
-                labels.spawn_kind,
-                format!("failed to launch {}: {error}", labels.process_description),
-            );
-        }
-        Ok(ProcessCaptureOutcome::WaitFailed { error }) => {
-            assessment.fail(
-                labels.wait_kind,
-                format!(
-                    "failed while waiting for {}: {error}",
-                    labels.process_description
-                ),
-            );
-        }
-        Err(error) => {
-            assessment.fail("backend_log_open_failed", error);
-        }
-    }
-}
-
-fn assess_failed_version_status(
-    prepared: &PreparedConversion,
-    status: ExitStatus,
-    assessment: &mut ConversionAssessment,
-) {
-    let stderr_prefix = read_log_prefix(&prepared.stderr_path).unwrap_or_default();
-    assessment.fail(
-        "backend_version_check_failed",
-        format!(
-            "backend --version exited with code {}: {}",
-            status
-                .code()
-                .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-            summarize_output(&stderr_prefix, "no stderr output")
-        ),
-    );
-}
-
-fn assess_probe_timeout(
-    assessment: &mut ConversionAssessment,
-    status: Option<ExitStatus>,
-    failure_kind: &str,
-    message: String,
-) {
-    assessment.exit_code = status.and_then(|status| status.code());
-    assessment.timed_out = true;
-    assessment.fail(failure_kind, message);
-}
-
-fn assess_successful_version_probe(
-    prepared: &PreparedConversion,
-    options: &ConvertOptions,
-    assessment: &mut ConversionAssessment,
-) {
-    let stdout_prefix = match read_log_bytes(&prepared.stdout_path, VERSION_OUTPUT_MAX_BYTES + 1) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            assessment.fail(
-                "backend_log_read_failed",
-                format!("failed to read backend version stdout log: {error}"),
-            );
-            return;
-        }
-    };
-    if stdout_prefix.len() as u64 > VERSION_OUTPUT_MAX_BYTES {
-        assessment.fail(
-            "backend_version_unrecognized",
-            format!(
-                "backend --version output exceeded the {VERSION_OUTPUT_MAX_BYTES} byte parse limit and cannot be treated as complete"
-            ),
-        );
-        return;
-    }
-    assess_version_revision(&stdout_prefix, options, assessment);
-}
-
-fn assess_version_revision(
-    stdout: &[u8],
-    options: &ConvertOptions,
-    assessment: &mut ConversionAssessment,
-) {
-    match parse_version_output(stdout) {
-        Some(reported) if revision_matches(&options.backend_revision, &reported) => {
-            assessment.reported_revision = Some(reported);
-        }
-        Some(reported) => {
-            assessment.reported_revision = Some(reported.clone());
-            assessment.fail(
-                "backend_revision_mismatch",
-                format!(
-                    "backend revision '{reported}' does not match expected pin '{}'",
-                    options.backend_revision
-                ),
-            );
-        }
-        None => {
-            assessment.fail(
-                "backend_version_unrecognized",
-                "backend --version output did not have the expected 'relinker <revision>' form"
-                    .to_owned(),
-            );
-        }
-    }
-}
-
-fn run_backend_conversion(
-    prepared: &PreparedConversion,
-    options: &ConvertOptions,
-    assessment: &mut ConversionAssessment,
-) {
-    let outcome = run_backend_process(
-        &prepared.backend_path,
-        &prepared.conversion_args,
-        Duration::from_secs(options.conversion_timeout_seconds),
-        BackendLogPaths {
-            stdout: &prepared.stdout_path,
-            stderr: &prepared.stderr_path,
-        },
-    );
-    assess_backend_outcome(
-        BackendOutcomeAssessment::new(
-            outcome,
-            CONVERSION_BACKEND_OUTCOME_LABELS,
-            options.conversion_timeout_seconds,
-        ),
-        assessment,
-        |status, assessment| assess_completed_conversion(prepared, status, assessment),
-    );
-}
-
-fn assess_completed_conversion(
-    prepared: &PreparedConversion,
-    status: ExitStatus,
-    assessment: &mut ConversionAssessment,
-) {
-    assessment.exit_code = status.code();
-    if status.success() {
-        return;
-    }
-    let stderr_prefix = read_log_prefix(&prepared.stderr_path).unwrap_or_default();
-    assessment.fail(
-        "backend_exit_nonzero",
-        format!(
-            "backend exited with code {}: {}",
-            assessment
-                .exit_code
-                .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-            summarize_output(&stderr_prefix, "no stderr output")
-        ),
-    );
-}
-
-struct BackendLogPaths<'a> {
-    stdout: &'a Path,
-    stderr: &'a Path,
-}
-
-fn run_backend_process(
-    program: &Path,
-    args: &[OsString],
-    timeout: Duration,
-    logs: BackendLogPaths<'_>,
-) -> Result<ProcessCaptureOutcome, String> {
-    let stdout_log = fs::File::create(logs.stdout).map_err(|error| {
-        format!(
-            "failed to open conversion stdout log '{}' for streaming: {error}",
-            logs.stdout.display()
-        )
-    })?;
-    let stderr_log = fs::File::create(logs.stderr).map_err(|error| {
-        format!(
-            "failed to open conversion stderr log '{}' for streaming: {error}",
-            logs.stderr.display()
-        )
-    })?;
-    Ok(run_process_capture(ProcessCaptureConfig {
-        program,
-        args,
-        timeout,
-        stdout_log,
-        stderr_log,
-    }))
-}
-
 #[cfg(windows)]
 fn move_file_no_replace(source: &Path, target: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
@@ -1051,153 +701,6 @@ fn publish_output_artifact(
 struct ConversionArtifactEvidence {
     output: ArtifactInspection,
     modules: HashMap<PathBuf, ArtifactInspection>,
-}
-
-fn build_conversion_manifest(
-    options: &ConvertOptions,
-    prepared: &PreparedConversion,
-    assessment: &ConversionAssessment,
-    artifact_evidence: ConversionArtifactEvidence,
-) -> ConversionManifest {
-    let ConversionArtifactEvidence {
-        output: output_inspection,
-        modules: module_output_inspections,
-    } = artifact_evidence;
-    ConversionManifest {
-        schema_version: 3,
-        generated_at_unix_seconds: unix_seconds(),
-        lucia_version: env!("CARGO_PKG_VERSION"),
-        backend: backend_provenance(options, prepared, assessment),
-        input: input_provenance(prepared),
-        modules: module_provenances(prepared, &module_output_inspections),
-        output: output_inspection.provenance,
-        command: command_provenance(prepared),
-        timeouts: timeout_provenance(options),
-        logs: log_provenance(prepared),
-        publication: publication_provenance(prepared),
-        result: result_provenance(assessment),
-    }
-}
-
-fn backend_provenance(
-    options: &ConvertOptions,
-    prepared: &PreparedConversion,
-    assessment: &ConversionAssessment,
-) -> BackendProvenance {
-    BackendProvenance {
-        kind: "anyps5-relinker",
-        expected_revision: options.backend_revision.clone(),
-        reported_revision: assessment.reported_revision.clone(),
-        executable_path: prepared.backend_path.to_string_lossy().into_owned(),
-        executable_sha256: Some(prepared.backend_hash.clone()),
-        stub: options.stub_backend,
-    }
-}
-
-fn artifact_provenance(
-    path: &Path,
-    sha256: Option<String>,
-    size_bytes: Option<u64>,
-) -> ArtifactProvenance {
-    ArtifactProvenance {
-        path: path.to_string_lossy().into_owned(),
-        sha256,
-        size_bytes,
-    }
-}
-
-fn input_provenance(prepared: &PreparedConversion) -> ArtifactProvenance {
-    artifact_provenance(
-        &prepared.input_path,
-        Some(prepared.input_hash.clone()),
-        Some(prepared.input_size_bytes),
-    )
-}
-
-fn module_provenances(
-    prepared: &PreparedConversion,
-    inspections: &HashMap<PathBuf, ArtifactInspection>,
-) -> Vec<ModuleProvenance> {
-    prepared
-        .modules
-        .iter()
-        .map(|module| module_provenance(module, inspections))
-        .collect()
-}
-
-fn command_provenance(prepared: &PreparedConversion) -> CommandProvenance {
-    CommandProvenance {
-        program: prepared.backend_path.to_string_lossy().into_owned(),
-        args: prepared
-            .conversion_args
-            .iter()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect(),
-        uses_shell: false,
-    }
-}
-
-fn timeout_provenance(options: &ConvertOptions) -> TimeoutProvenance {
-    TimeoutProvenance {
-        version_seconds: options.version_timeout_seconds,
-        conversion_seconds: options.conversion_timeout_seconds,
-    }
-}
-
-fn log_provenance(prepared: &PreparedConversion) -> LogProvenance {
-    LogProvenance {
-        stdout_path: prepared.stdout_path.to_string_lossy().into_owned(),
-        stderr_path: prepared.stderr_path.to_string_lossy().into_owned(),
-        capture: "streamed",
-        diagnostic_prefix_bytes: LOG_DIAGNOSTIC_PREFIX_BYTES,
-    }
-}
-
-fn publication_provenance(prepared: &PreparedConversion) -> PublicationProvenance {
-    PublicationProvenance {
-        temporary_path: prepared.partial_output_path.to_string_lossy().into_owned(),
-        mode: "atomic_no_clobber_fail_closed",
-    }
-}
-
-fn result_provenance(assessment: &ConversionAssessment) -> ResultProvenance {
-    ResultProvenance {
-        status: if assessment.success {
-            "success"
-        } else {
-            "failure"
-        },
-        failure_kind: assessment.failure_kind.clone(),
-        exit_code: assessment.exit_code,
-        timed_out: assessment.timed_out,
-        elapsed_ms: assessment.elapsed_ms,
-        message: assessment.message.clone(),
-    }
-}
-
-fn module_provenance(
-    module: &PreparedModule,
-    inspections: &HashMap<PathBuf, ArtifactInspection>,
-) -> ModuleProvenance {
-    ModuleProvenance {
-        input: artifact_provenance(
-            &module.input_path,
-            Some(module.input_hash.clone()),
-            Some(module.input_size_bytes),
-        ),
-        source_directory: module.source_directory.clone(),
-        output: module_output_provenance(module, inspections),
-    }
-}
-
-fn module_output_provenance(
-    module: &PreparedModule,
-    inspections: &HashMap<PathBuf, ArtifactInspection>,
-) -> ArtifactProvenance {
-    inspections
-        .get(&module.output_path)
-        .map(|inspection| inspection.provenance.clone())
-        .unwrap_or_else(|| artifact_provenance(&module.output_path, None, None))
 }
 
 fn write_manifest_json(path: &Path, manifest: &ConversionManifest) -> Result<(), String> {
