@@ -201,10 +201,22 @@ fn cleanup_module_outputs(
     if preserve_module_outputs {
         return Ok(());
     }
+    let mut removal_errors = Vec::new();
     for output_path in module_output_files(&prepared.work_dir_path)? {
-        let _ = fs::remove_file(output_path);
+        if let Err(error) = fs::remove_file(&output_path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            removal_errors.push(format!("'{}': {error}", output_path.display()));
+        }
     }
-    Ok(())
+    if removal_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "failed to remove module output artifact {}",
+            removal_errors.join("; ")
+        ))
+    }
 }
 
 fn report_cleanup_failure(result: &mut Result<ConversionOutcome, String>, cleanup_error: &str) {

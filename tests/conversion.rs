@@ -878,6 +878,21 @@ fn rollback_scan_failure_is_reported_and_lock_is_retained() {
 }
 
 #[test]
+fn rollback_removal_failure_is_reported_and_lock_is_retained() {
+    let test_dir = TestDir::new("conversion", "module rollback removal failure");
+    let input = copy_multi_module_fixture(&test_dir);
+    let work_dir = work_dir(&test_dir);
+    let output = run_convert(
+        &input,
+        &work_dir,
+        &[("LUCIA_STUB_MODULE_OUTPUT_IS_DIRECTORY", "1")],
+    );
+
+    assert_failed_process(&output, "failed to remove module output artifact");
+    assert!(lock_path(&work_dir).exists());
+}
+
+#[test]
 fn transient_module_added_and_removed_during_conversion_fails_closed() {
     let test_dir = TestDir::new("conversion", "transient module during conversion");
     let input = copy_multi_module_fixture(&test_dir);

@@ -91,6 +91,10 @@ fn write_conversion_output(args: &[std::ffi::OsString]) -> Option<i32> {
         eprintln!("stub backend failed to replace module output directory: {error}");
         return Some(2);
     }
+    if let Err(error) = replace_module_output_file_if_requested(&output) {
+        eprintln!("stub backend failed to replace module output file: {error}");
+        return Some(2);
+    }
     if let Err(error) = fs::write(&output, b"lucia stub converted artifact\n") {
         eprintln!(
             "stub backend failed to write output '{}': {error}",
@@ -115,6 +119,18 @@ fn replace_module_output_directory_if_requested(output: &std::path::Path) -> std
         .join("sce_module");
     fs::remove_dir_all(&directory)?;
     fs::write(directory, b"scan blocked")
+}
+
+fn replace_module_output_file_if_requested(output: &std::path::Path) -> std::io::Result<()> {
+    if env::var_os("LUCIA_STUB_MODULE_OUTPUT_IS_DIRECTORY").is_none() {
+        return Ok(());
+    }
+    let path = output
+        .parent()
+        .expect("stub output should have a parent")
+        .join("app0/sce_module/lucia-module.prx.guest.prx");
+    fs::remove_file(&path)?;
+    fs::create_dir(path)
 }
 
 fn write_module_outputs(
