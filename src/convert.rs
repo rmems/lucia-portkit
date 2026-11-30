@@ -165,28 +165,54 @@ fn convert_prepared(
         let _ = fs::remove_file(&prepared.output_path);
     }
     let preserve_module_outputs = result.as_ref().is_ok_and(|outcome| outcome.success);
-    cleanup_conversion_artifacts(&prepared, preserve_module_outputs);
+    let mut result = result;
+    if let Err(cleanup_error) = cleanup_conversion_artifacts(&prepared, preserve_module_outputs) {
+        report_cleanup_failure(&mut result, &cleanup_error);
+    }
     result
 }
 
-fn cleanup_conversion_artifacts(prepared: &PreparedConversion, preserve_module_outputs: bool) {
+fn cleanup_conversion_artifacts(
+    prepared: &PreparedConversion,
+    preserve_module_outputs: bool,
+) -> Result<(), String> {
     if artifact_entry_exists(&prepared.partial_output_path).unwrap_or(false) {
         let _ = fs::remove_file(&prepared.partial_output_path);
     }
-    cleanup_module_outputs(prepared, preserve_module_outputs);
-    let _ = fs::remove_file(&prepared.lock_path);
+    let module_cleanup = cleanup_module_outputs(prepared, preserve_module_outputs);
+    if module_cleanup.is_ok() {
+        let _ = fs::remove_file(&prepared.lock_path);
+    }
+    module_cleanup
 }
 
-fn cleanup_module_outputs(prepared: &PreparedConversion, preserve_module_outputs: bool) {
+fn cleanup_module_outputs(
+    prepared: &PreparedConversion,
+    preserve_module_outputs: bool,
+) -> Result<(), String> {
     if preserve_module_outputs {
-        return;
+        return Ok(());
     }
-    for module in &prepared.modules {
-        let _ = fs::remove_file(&module.output_path);
+    for output_path in module_output_files(&prepared.work_dir_path)? {
+        let _ = fs::remove_file(output_path);
     }
-    if let Ok(output_paths) = module_output_files(&prepared.work_dir_path) {
-        for output_path in output_paths {
-            let _ = fs::remove_file(output_path);
+    Ok(())
+}
+
+fn report_cleanup_failure(result: &mut Result<ConversionOutcome, String>, cleanup_error: &str) {
+    let warning = format!(
+        "rollback incomplete: {cleanup_error}; conversion lock was retained for manual inspection"
+    );
+    match result {
+        Err(error) => {
+            error.push_str("; ");
+            error.push_str(&warning);
+        }
+        Ok(outcome) => {
+            outcome.message = Some(match outcome.message.take() {
+                Some(message) => format!("{message}; {warning}"),
+                None => warning,
+            });
         }
     }
 }
