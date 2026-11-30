@@ -8,7 +8,6 @@ const ELF_HEADER_LEN: usize = 64;
 const PROGRAM_HEADER_LEN: usize = 56;
 const MAX_PROGRAM_HEADERS: u16 = 1024;
 const MAX_DYNAMIC_ENTRIES: u64 = 4096;
-const MAX_DYNAMIC_STRING_BYTES: u64 = 256;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const DT_STRTAB: u64 = 5;
@@ -254,7 +253,7 @@ impl DynamicStringTable {
     fn read_string(&self, file: &mut File, string_offset: u64) -> Option<String> {
         let file_offset = self.file_offset.checked_add(string_offset)?;
         let remaining = self.size.checked_sub(string_offset)?;
-        read_dynamic_string(file, file_offset, remaining.min(MAX_DYNAMIC_STRING_BYTES))
+        read_dynamic_string(file, file_offset, remaining)
     }
 }
 
@@ -270,14 +269,22 @@ fn virtual_to_offset(address: u64, segments: &[LoadSegment]) -> Option<u64> {
 }
 
 fn read_dynamic_string(file: &mut File, offset: u64, max_len: u64) -> Option<String> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
     let mut bytes = Vec::new();
-    for index in 0..max_len {
-        let mut byte = [0_u8; 1];
-        read_at(file, offset.checked_add(index)?, &mut byte).ok()?;
-        if byte[0] == 0 {
+    let mut remaining = max_len;
+    let mut chunk = [0_u8; 8192];
+    while remaining > 0 {
+        let chunk_len = remaining.min(chunk.len() as u64) as usize;
+        let read = file.read(&mut chunk[..chunk_len]).ok()?;
+        if read == 0 {
+            return None;
+        }
+        if let Some(nul_index) = chunk[..read].iter().position(|byte| *byte == 0) {
+            bytes.extend_from_slice(&chunk[..nul_index]);
             return String::from_utf8(bytes).ok();
         }
-        bytes.push(byte[0]);
+        bytes.extend_from_slice(&chunk[..read]);
+        remaining -= read as u64;
     }
     None
 }
@@ -315,7 +322,7 @@ fn read_u64(bytes: &[u8], offset: ByteOffset) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{elf_layout, elf_module_identity, is_elf_file};
+    use super::{elf_layout, elf_module_identity, is_elf_file, read_dynamic_string};
     use std::path::Path;
 
     #[test]
@@ -341,6 +348,23 @@ mod tests {
         let layout = elf_layout(&mut file).expect("fixture layout should parse");
         let _ = std::fs::remove_file(&path);
         assert_eq!(layout.load_segments[0].file_size, 0x100);
+    }
+
+    #[test]
+    fn dynamic_strings_use_the_declared_table_bound() {
+        let mut bytes = vec![b'a'; 300];
+        bytes.push(0);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "lucia-long-dynamic-string-{}.bin",
+                std::process::id()
+            ));
+        std::fs::write(&path, bytes).expect("long string fixture should write");
+        let mut file = std::fs::File::open(&path).expect("long string fixture should open");
+        let value = read_dynamic_string(&mut file, 0, 301);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(value.as_deref().map(str::len), Some(300));
     }
 
     #[test]
