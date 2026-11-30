@@ -67,7 +67,7 @@ struct DynamicStringReferencesBuilder {
 
 #[derive(Default)]
 pub(crate) struct ElfModuleIdentity {
-    pub(crate) soname: Option<String>,
+    pub(crate) soname: Option<Vec<u8>>,
 }
 
 pub(crate) fn is_elf_file(path: &Path) -> io::Result<bool> {
@@ -96,9 +96,9 @@ fn read_optional_soname(
     file: &mut File,
     string_table: &DynamicStringTable,
     references: &DynamicStringReferences,
-) -> Option<Option<String>> {
+) -> Option<Option<Vec<u8>>> {
     match references.soname_offset {
-        Some(offset) => string_table.read_string(file, offset).map(Some),
+        Some(offset) => string_table.read_bytes(file, offset).map(Some),
         None => Some(None),
     }
 }
@@ -225,10 +225,10 @@ impl DynamicStringReferencesBuilder {
 }
 
 impl DynamicStringTable {
-    fn read_string(&self, file: &mut File, string_offset: u64) -> Option<String> {
+    fn read_bytes(&self, file: &mut File, string_offset: u64) -> Option<Vec<u8>> {
         let file_offset = self.file_offset.checked_add(string_offset)?;
         let remaining = self.size.checked_sub(string_offset)?;
-        read_dynamic_string(file, file_offset, remaining)
+        read_dynamic_bytes(file, file_offset, remaining)
     }
 }
 
@@ -243,7 +243,7 @@ fn virtual_to_offset(address: u64, segments: &[LoadSegment]) -> Option<u64> {
     })
 }
 
-fn read_dynamic_string(file: &mut File, offset: u64, max_len: u64) -> Option<String> {
+fn read_dynamic_bytes(file: &mut File, offset: u64, max_len: u64) -> Option<Vec<u8>> {
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut bytes = Vec::new();
     let mut remaining = max_len;
@@ -256,7 +256,7 @@ fn read_dynamic_string(file: &mut File, offset: u64, max_len: u64) -> Option<Str
         }
         if let Some(nul_index) = chunk[..read].iter().position(|byte| *byte == 0) {
             bytes.extend_from_slice(&chunk[..nul_index]);
-            return String::from_utf8(bytes).ok();
+            return Some(bytes);
         }
         bytes.extend_from_slice(&chunk[..read]);
         remaining -= read as u64;
@@ -297,7 +297,7 @@ fn read_u64(bytes: &[u8], offset: ByteOffset) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{elf_layout, elf_module_identity, is_elf_file, read_dynamic_string};
+    use super::{elf_layout, elf_module_identity, is_elf_file, read_dynamic_bytes};
     use std::path::Path;
 
     #[test]
@@ -328,6 +328,7 @@ mod tests {
     #[test]
     fn dynamic_strings_use_the_declared_table_bound() {
         let mut bytes = vec![b'a'; 300];
+        bytes.push(0xff);
         bytes.push(0);
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -337,9 +338,10 @@ mod tests {
             ));
         std::fs::write(&path, bytes).expect("long string fixture should write");
         let mut file = std::fs::File::open(&path).expect("long string fixture should open");
-        let value = read_dynamic_string(&mut file, 0, 301);
+        let value = read_dynamic_bytes(&mut file, 0, 302);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(value.as_deref().map(str::len), Some(300));
+        assert_eq!(value.as_deref().map(<[u8]>::len), Some(301));
+        assert_eq!(value.as_deref().and_then(<[u8]>::last), Some(&0xff));
     }
 
     #[test]
@@ -348,6 +350,6 @@ mod tests {
             .join("tests/fixtures/multi-module/sce_module/lucia-module.prx");
         assert!(is_elf_file(&module).expect("fixture should be readable"));
         let identity = elf_module_identity(&module).expect("fixture identity should parse");
-        assert_eq!(identity.soname.as_deref(), Some("lucia-module.prx"));
+        assert_eq!(identity.soname.as_deref(), Some(&b"lucia-module.prx"[..]));
     }
 }

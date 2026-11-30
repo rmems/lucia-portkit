@@ -123,7 +123,7 @@ fn encoded_file_name(file_name: &OsString) -> &[u8] {
 
 fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidate>, String> {
     let input_path = entry.path();
-    let metadata = entry.metadata().map_err(|error| {
+    let metadata = fs::symlink_metadata(&input_path).map_err(|error| {
         format!(
             "failed to inspect module artifact '{}': {error}",
             input_path.display()
@@ -253,24 +253,15 @@ fn read_module_output_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
                 directory.display()
             )
         })?;
-        if let Some(output) = module_output_file(&entry)? {
+        if let Some(output) = module_output_file(&entry) {
             outputs.push(output);
         }
     }
     Ok(outputs)
 }
 
-fn module_output_file(entry: &fs::DirEntry) -> Result<Option<PathBuf>, String> {
-    let path = entry.path();
-    let is_file = entry
-        .file_type()
-        .map_err(|error| {
-            format!(
-                "failed to inspect module output artifact '{}': {error}",
-                path.display()
-            )
-        })?
-        .is_file();
-    let is_output = encoded_file_name(&entry.file_name()).ends_with(b".guest.prx");
-    Ok((is_file && is_output).then_some(path))
+fn module_output_file(entry: &fs::DirEntry) -> Option<PathBuf> {
+    encoded_file_name(&entry.file_name())
+        .ends_with(b".guest.prx")
+        .then(|| entry.path())
 }
