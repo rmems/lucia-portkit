@@ -121,7 +121,11 @@ fn encoded_file_name(file_name: &OsString) -> &[u8] {
     file_name.as_os_str().as_encoded_bytes()
 }
 
-fn has_module_output_suffix(file_name: &OsString) -> bool {
+fn is_backend_output_file_name(file_name: &OsString) -> bool {
+    encoded_file_name(file_name).ends_with(b".guest.prx")
+}
+
+fn is_output_namespace_artifact(file_name: &OsString) -> bool {
     let bytes = encoded_file_name(file_name);
     let suffix = b".guest.prx";
     if cfg!(windows) {
@@ -150,7 +154,7 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
         return Ok(None);
     }
     let file_name = entry.file_name();
-    if has_module_output_suffix(&file_name)
+    if is_backend_output_file_name(&file_name)
         || !is_elf_file(&input_path).map_err(|error| {
             format!(
                 "failed to read module artifact '{}': {error}",
@@ -272,5 +276,29 @@ fn read_module_output_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn module_output_file(entry: &fs::DirEntry) -> Option<PathBuf> {
-    has_module_output_suffix(&entry.file_name()).then(|| entry.path())
+    is_output_namespace_artifact(&entry.file_name()).then(|| entry.path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_backend_output_file_name, is_output_namespace_artifact};
+    use std::ffi::OsString;
+
+    #[test]
+    fn input_suffix_filter_matches_backend_case_sensitive_rule() {
+        assert!(is_backend_output_file_name(&OsString::from(
+            "plugin.guest.prx"
+        )));
+        assert!(!is_backend_output_file_name(&OsString::from(
+            "plugin.GUEST.PRX"
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_output_scan_detects_case_variant_collisions() {
+        assert!(is_output_namespace_artifact(&OsString::from(
+            "plugin.GUEST.PRX"
+        )));
+    }
 }
