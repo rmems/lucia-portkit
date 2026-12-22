@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::env;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -146,75 +146,33 @@ fn write_module_outputs(
         return Ok(());
     };
     let input = PathBuf::from(input);
-    let (Some(input_directory), Some(output_directory)) = (input.parent(), output.parent()) else {
+    let Some(output_directory) = output.parent() else {
         return Ok(());
     };
-    for directory_name in ["sce_module", "sce_modules", "prx"] {
-        write_module_directory(input_directory, output_directory, directory_name)?;
+    if let Some(path) = env::var_os("LUCIA_STUB_WAIT_FOR_MODULE") {
+        wait_for_module(Path::new(&path))?;
+    }
+    let include_backups = env::var_os("LUCIA_STUB_CONVERT_BACKUP_MODULES").is_some();
+    for target in lucia_portkit::fixture_module_outputs(&input, output_directory, include_backups)
+        .map_err(io::Error::other)?
+    {
+        fs::create_dir_all(target.parent().expect("module output should have a parent"))?;
+        fs::write(target, b"lucia stub converted module\n")?;
     }
     Ok(())
 }
 
-fn write_module_directory(
-    input_directory: &std::path::Path,
-    output_directory: &std::path::Path,
-    directory_name: &str,
-) -> std::io::Result<()> {
-    let directory = input_directory.join(directory_name);
-    if !directory.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            write_module_output(&entry, output_directory, directory_name)?;
+fn wait_for_module(path: &Path) -> io::Result<()> {
+    for _ in 0..200 {
+        if path.is_file() {
+            return Ok(());
         }
+        thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
-}
-
-fn write_module_output(
-    entry: &fs::DirEntry,
-    output_directory: &std::path::Path,
-    directory_name: &str,
-) -> std::io::Result<()> {
-    let path = entry.path();
-    let file_name = path
-        .file_name()
-        .expect("module path should have a file name")
-        .to_string_lossy();
-    if should_skip_module_file(&file_name, &path)? {
-        return Ok(());
-    }
-    let target = output_directory
-        .join("app0")
-        .join(directory_name)
-        .join(format!("{file_name}.guest.prx"));
-    fs::create_dir_all(target.parent().expect("module output should have a parent"))?;
-    fs::write(target, b"lucia stub converted module\n")
-}
-
-fn should_skip_module_file(file_name: &str, path: &std::path::Path) -> std::io::Result<bool> {
-    if file_name.ends_with(".guest.prx") || skips_backup_module(file_name) {
-        return Ok(true);
-    }
-    is_elf_file(path).map(|is_elf| !is_elf)
-}
-
-fn skips_backup_module(file_name: &str) -> bool {
-    if env::var_os("LUCIA_STUB_CONVERT_BACKUP_MODULES").is_some() {
-        return false;
-    }
-    file_name.ends_with(".esbak") || file_name.ends_with(".prxbak")
-}
-
-fn is_elf_file(path: &std::path::Path) -> std::io::Result<bool> {
-    let mut magic = [0_u8; 4];
-    match File::open(path)?.read_exact(&mut magic) {
-        Ok(()) => Ok(magic == *b"ELF"),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(error) => Err(error),
-    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "test module did not appear",
+    ))
 }
 
 fn delete_sce_module_after_output_if_requested(args: &[std::ffi::OsString]) -> Option<i32> {

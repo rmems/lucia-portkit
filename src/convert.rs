@@ -63,7 +63,8 @@ fn convert_prepared(
     let started = Instant::now();
 
     let mut assessment = backend::probe_backend_revision(&prepared, options);
-    if assessment.failure_kind.is_none() {
+    let conversion_attempted = assessment.failure_kind.is_none();
+    if conversion_attempted {
         backend::run_backend_conversion(&prepared, options, &mut assessment);
     }
     if assessment.failure_kind.is_none() {
@@ -95,7 +96,8 @@ fn convert_prepared(
     if result.is_err() && success {
         let _ = fs::remove_file(&prepared.output_path);
     }
-    let preserve_module_outputs = result.as_ref().is_ok_and(|outcome| outcome.success);
+    let preserve_module_outputs =
+        !conversion_attempted || result.as_ref().is_ok_and(|outcome| outcome.success);
     let mut result = result;
     drop(prepared.staged_inputs.take());
     if let Err(cleanup_error) = cleanup_conversion_artifacts(&prepared, preserve_module_outputs) {
@@ -562,11 +564,12 @@ fn assess_module_outputs(
         .filter(|module| module.output_required)
     {
         let inspection = inspect_artifact(&module.output_path);
-        if let Some((failure_kind, message)) = module_output_problem(module, &inspection) {
+        let problem = module_output_problem(module, &inspection);
+        inspections.insert(module.output_path.clone(), inspection);
+        if let Some((failure_kind, message)) = problem {
             assessment.fail(failure_kind, message);
             return inspections;
         }
-        inspections.insert(module.output_path.clone(), inspection);
     }
     assess_unexpected_module_output(prepared, assessment);
     inspections

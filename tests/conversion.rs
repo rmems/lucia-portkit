@@ -731,7 +731,16 @@ fn assert_linked_module_preflight(
         return;
     };
     assert_preflight_rejected(&run.output, expected_stderr, &run.work_dir);
-    assert!(!stdout_path(&run.work_dir).exists());
+    assert!(
+        !run.work_dir
+            .join("lucia-module-root.conversion.stdout.txt")
+            .exists()
+    );
+    assert!(
+        !run.work_dir
+            .join("lucia-module-root.conversion-manifest.json")
+            .exists()
+    );
 }
 
 #[cfg(windows)]
@@ -923,12 +932,12 @@ fn transient_module_added_and_removed_during_conversion_fails_closed() {
     let stage = work_dir.join(".conversion-inputs");
     let target = stage.join("sce_module/transient-module.prx");
     let lock = stage.join("lucia-module-root.elf");
-    let copier = copy_module_after_stage(source, target, lock);
+    let copier = copy_module_after_stage(source, target.clone(), lock);
     let output = run_convert(
         &input,
         &work_dir,
         &[
-            ("LUCIA_STUB_SLEEP_MS", "500"),
+            ("LUCIA_STUB_WAIT_FOR_MODULE", target.to_str().unwrap()),
             (
                 "LUCIA_STUB_DELETE_SCE_MODULE_AFTER_OUTPUT",
                 "transient-module.prx",
@@ -962,8 +971,12 @@ fn module_added_during_conversion_fails_closed() {
     let target = module_dir.join("late-module.prx");
     let work_dir = work_dir(&test_dir);
     let staged_root = work_dir.join(".conversion-inputs/lucia-module-root.elf");
-    let copier = copy_module_after_stage(source, target, staged_root);
-    let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_SLEEP_MS", "500")]);
+    let copier = copy_module_after_stage(source, target.clone(), staged_root);
+    let output = run_convert(
+        &input,
+        &work_dir,
+        &[("LUCIA_STUB_WAIT_FOR_MODULE", target.to_str().unwrap())],
+    );
     copier.join().expect("late module copier should finish");
     assert_failed_process(
         &output,
@@ -1056,6 +1069,22 @@ fn conflicting_module_directory_aliases_fail_before_backend_execution() {
     assert!(
         !work
             .join("lucia-module-root.conversion.stdout.txt")
+            .exists()
+    );
+}
+
+#[test]
+fn a_hard_link_to_the_root_is_excluded_from_the_bundle() {
+    let test_dir = TestDir::new("conversion", "hard-linked root");
+    let input = copy_multi_module_fixture(&test_dir);
+    let work = work_dir(&test_dir);
+    fs::hard_link(&input, multi_module_dir(&input).join("root-alias.prx")).unwrap();
+
+    let manifest = successful_module_manifest(&input, &work, &[]);
+    assert_eq!(manifest["modules"].as_array().unwrap().len(), 1);
+    assert!(
+        !work
+            .join("app0/sce_module/root-alias.prx.guest.prx")
             .exists()
     );
 }

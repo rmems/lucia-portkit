@@ -36,6 +36,7 @@ pub(crate) fn discover_module_inputs(
     let mut modules = Vec::new();
     for directory_name in MODULE_DIRECTORY_NAMES {
         modules.extend(read_named_module_directory(
+            input,
             input_directory,
             directory_name,
             work_dir,
@@ -54,6 +55,7 @@ pub(crate) fn discover_module_inputs(
 }
 
 fn read_named_module_directory(
+    input: &Path,
     input_directory: &Path,
     directory_name: &str,
     work_dir: &Path,
@@ -65,7 +67,7 @@ fn read_named_module_directory(
             directory.display()
         )),
         Ok(metadata) if metadata.is_dir() => {
-            read_module_directory(&directory, directory_name, work_dir)
+            read_module_directory(input, &directory, directory_name, work_dir)
         }
         Ok(_) => Ok(Vec::new()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -77,6 +79,7 @@ fn read_named_module_directory(
 }
 
 fn read_module_directory(
+    input: &Path,
     directory: &Path,
     directory_name: &str,
     work_dir: &Path,
@@ -92,7 +95,7 @@ fn read_module_directory(
     entries.sort_by_key(fs::DirEntry::file_name);
     let mut candidates = Vec::new();
     for entry in entries {
-        if let Some(candidate) = inspect_module_candidate(entry)? {
+        if let Some(candidate) = inspect_module_candidate(input, entry)? {
             candidates.push(candidate);
         }
     }
@@ -145,7 +148,10 @@ fn is_output_namespace_artifact(file_name: &OsString) -> bool {
     }
 }
 
-fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidate>, String> {
+fn inspect_module_candidate(
+    input: &Path,
+    entry: fs::DirEntry,
+) -> Result<Option<ModuleCandidate>, String> {
     let input_path = entry.path();
     let metadata = fs::symlink_metadata(&input_path).map_err(|error| {
         format!(
@@ -171,6 +177,14 @@ fn inspect_module_candidate(entry: fs::DirEntry) -> Result<Option<ModuleCandidat
             )
         })?
     {
+        return Ok(None);
+    }
+    if same_file::is_same_file(input, &input_path).map_err(|error| {
+        format!(
+            "failed to compare module '{}': {error}",
+            input_path.display()
+        )
+    })? {
         return Ok(None);
     }
     let input_hash = sha256_file(&input_path).map_err(|error| {
