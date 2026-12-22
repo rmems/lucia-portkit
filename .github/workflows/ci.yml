@@ -69,12 +69,25 @@ jobs:
           $artifact = Join-Path $work 'lucia-minimal.converted.exe'
           & $lucia launch --artifact $artifact --work-dir $work --timeout-seconds 30 --expect-stdout "Transferring control to ELF entry point`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $lucia validate --input tests/fixtures/multi-module/lucia-module-root.elf --work-dir $work
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $lucia convert --input tests/fixtures/multi-module/lucia-module-root.elf --work-dir $work --backend $env:BACKEND --backend-revision 62bd7dd61e2b8a7a59262c4c145edff549bae5b9 --version-timeout-seconds 30 --conversion-timeout-seconds 300
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $moduleArtifact = Join-Path $work 'lucia-module-root.converted.exe'
+          & $lucia launch --artifact $moduleArtifact --work-dir $work --timeout-seconds 30 --expect-stdout "Transferring control to ELF entry point`n" --expect-exit-code 42
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify expected fixture output
         shell: pwsh
         run: |
           $expected = "Transferring control to ELF entry point`n"
           $actual = Get-Content -Raw -Path 'ci-work/lucia-minimal.converted.launch.stdout.txt'
           if ($actual -ne $expected) { throw 'fixture stdout did not match expected smoke output' }
+          $moduleActual = Get-Content -Raw -Path 'ci-work/lucia-module-root.converted.launch.stdout.txt'
+          if ($moduleActual -ne $expected) { throw 'multi-module fixture stdout did not match expected smoke output' }
+          $conversion = Get-Content -Raw -Path 'ci-work/lucia-module-root.conversion-manifest.json' | ConvertFrom-Json
+          if ($conversion.modules.Count -ne 1) { throw 'multi-module conversion manifest did not record exactly one module' }
+          if ($conversion.modules[0].input.sha256 -ne '522acbe524efcbdf5c2b52b8da4a8c0c71d069552701628fc514efc2a850fb52') { throw 'multi-module input hash drifted' }
+          if (-not $conversion.modules[0].output.sha256) { throw 'converted module output hash missing' }
       - name: Publish manifests and non-proprietary logs
         if: success()
         uses: actions/upload-artifact@v4

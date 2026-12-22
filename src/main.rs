@@ -14,7 +14,7 @@ use std::process;
 const USAGE: &str = "Usage:
   lucia-portkit validate --input <INPUT> --work-dir <DIR>
   lucia-portkit convert --input <INPUT> --work-dir <DIR> --backend <RELINKER> --backend-revision <REV> [--stub-backend] [--version-timeout-seconds <N>] [--conversion-timeout-seconds <N>]
-  lucia-portkit launch --artifact <EXE> --work-dir <DIR> [--timeout-seconds <N>] [--expect-stdout <TEXT>]
+  lucia-portkit launch --artifact <EXE> --work-dir <DIR> [--timeout-seconds <N>] [--expect-stdout <TEXT>] [--expect-exit-code <N>]
   lucia-portkit --help
 
 Validate a PS5 ELF input before any backend process is launched.
@@ -357,6 +357,7 @@ fn parse_launch_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseO
     let mut work_dir = None;
     let mut timeout_seconds = DEFAULT_LAUNCH_TIMEOUT_SECONDS;
     let mut expected_stdout = None;
+    let mut expected_exit_code = 0;
 
     while let Some(argument) = args.next() {
         match parse_launch_argument(args, &argument)? {
@@ -364,19 +365,11 @@ fn parse_launch_args(args: &mut impl Iterator<Item = OsString>) -> Result<ParseO
             LaunchArgument::WorkDir(value) => work_dir = Some(value),
             LaunchArgument::Timeout(value) => timeout_seconds = value,
             LaunchArgument::ExpectedStdout(value) => expected_stdout = Some(value),
+            LaunchArgument::ExpectedExitCode(value) => expected_exit_code = value,
             LaunchArgument::Help => return Ok(ParseOutcome::Help),
         }
     }
 
-    build_launch_outcome(artifact, work_dir, timeout_seconds, expected_stdout)
-}
-
-fn build_launch_outcome(
-    artifact: Option<PathBuf>,
-    work_dir: Option<PathBuf>,
-    timeout_seconds: u64,
-    expected_stdout: Option<String>,
-) -> Result<ParseOutcome, String> {
     let artifact = artifact.ok_or_else(|| "missing required --artifact <EXE>".to_owned())?;
     let work_dir = work_dir.ok_or_else(|| "missing required --work-dir <DIR>".to_owned())?;
     Ok(ParseOutcome::Launch(LaunchOptions {
@@ -384,6 +377,7 @@ fn build_launch_outcome(
         work_dir,
         timeout_seconds,
         expected_stdout,
+        expected_exit_code,
     }))
 }
 
@@ -392,6 +386,7 @@ enum LaunchArgument {
     WorkDir(PathBuf),
     Timeout(u64),
     ExpectedStdout(String),
+    ExpectedExitCode(i32),
     Help,
 }
 
@@ -429,6 +424,13 @@ fn parse_other_launch_argument(
         return Ok(LaunchArgument::ExpectedStdout(
             value.to_string_lossy().into_owned(),
         ));
+    }
+    if let Some(value) = option_value(args, argument, "--expect-exit-code")? {
+        return value
+            .to_str()
+            .and_then(|value| value.parse::<i32>().ok())
+            .map(LaunchArgument::ExpectedExitCode)
+            .ok_or_else(|| "--expect-exit-code must be an integer".to_owned());
     }
     if argument == "--help" || argument == "-h" {
         return Ok(LaunchArgument::Help);

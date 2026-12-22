@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[allow(dead_code)]
@@ -10,31 +10,49 @@ mod common;
 
 use common::TestDir;
 
-const EXPECTED_SHA256: &str = "efb7a1d5f0cb558462d4856bcdcae3ff116eee59ab5a8fa787aa59f25cdad0bd";
+const ARTIFACTS: [(&str, &str); 3] = [
+    (
+        "lucia-minimal.elf",
+        "efb7a1d5f0cb558462d4856bcdcae3ff116eee59ab5a8fa787aa59f25cdad0bd",
+    ),
+    (
+        "multi-module/lucia-module-root.elf",
+        "781f8a7cf286b72a5b97f574230c0074bce5c1c7260b0470b16bf5b23f6ee381",
+    ),
+    (
+        "multi-module/sce_module/lucia-module.prx",
+        "522acbe524efcbdf5c2b52b8da4a8c0c71d069552701628fc514efc2a850fb52",
+    ),
+];
 
 #[test]
 fn clean_regeneration_twice_has_expected_stable_sha256() {
     let test_dir = TestDir::new("fixture", "reproducibility");
-    let first_bytes = generate(&test_dir, "first");
-    let second_bytes = generate(&test_dir, "second");
-    assert_eq!(first_bytes, second_bytes);
-    assert_eq!(sha256(&first_bytes), EXPECTED_SHA256);
-    assert_eq!(sha256(&second_bytes), EXPECTED_SHA256);
+    let first = generate(&test_dir, "first");
+    let second = generate(&test_dir, "second");
+    assert_eq!(first, second);
 
-    let checked_in = fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("lucia-minimal.elf"),
-    )
-    .expect("checked-in fixture should be readable");
-    assert_eq!(
-        checked_in, first_bytes,
-        "checked-in fixture drifted from the deterministic generator"
-    );
+    for ((relative_path, expected_hash), bytes) in ARTIFACTS.iter().zip(&first) {
+        assert_eq!(
+            sha256(bytes),
+            *expected_hash,
+            "hash mismatch for {relative_path}"
+        );
+        let checked_in = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join(relative_path),
+        )
+        .expect("checked-in fixture should be readable");
+        assert_eq!(
+            &checked_in, bytes,
+            "checked-in fixture drifted from the deterministic generator: {relative_path}"
+        );
+    }
 }
 
-fn generate(test_dir: &TestDir, name: &str) -> Vec<u8> {
+fn generate(test_dir: &TestDir, name: &str) -> Vec<Vec<u8>> {
     let root = test_dir.path().join(name);
     fs::create_dir_all(root.join("tests").join("fixtures"))
         .expect("fixture directory should exist");
@@ -47,12 +65,15 @@ fn generate(test_dir: &TestDir, name: &str) -> Vec<u8> {
         "fixture generator failed: {}",
         String::from_utf8_lossy(&output_status.stderr)
     );
-    fs::read(
-        root.join("tests")
-            .join("fixtures")
-            .join("lucia-minimal.elf"),
-    )
-    .expect("generated fixture should be readable")
+    ARTIFACTS
+        .iter()
+        .map(|(relative_path, _)| generated_path(&root, relative_path))
+        .map(|path| fs::read(path).expect("generated fixture should be readable"))
+        .collect()
+}
+
+fn generated_path(root: &Path, relative_path: &str) -> PathBuf {
+    root.join("tests").join("fixtures").join(relative_path)
 }
 
 fn sha256(bytes: &[u8]) -> String {
