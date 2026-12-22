@@ -3,6 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
 const ELF_HEADER_LEN: usize = 64;
@@ -111,7 +112,7 @@ impl DynamicStringReferences {
         let size = self.string_table_size;
         let file_offset = match self.string_table_location {
             StringTableLocation::Virtual(address) => {
-                virtual_to_offset(address, size, &layout.load_segments)?
+                virtual_to_offset(address..address.checked_add(size)?, &layout.load_segments)?
             }
             StringTableLocation::SceRelative(relative) => {
                 let (offset, length) = layout.sce_data?;
@@ -257,14 +258,15 @@ impl DynamicStringTable {
     fn read_digest(&self, file: &mut File, string_offset: u64) -> Option<Option<[u8; 32]>> {
         let file_offset = self.file_offset.checked_add(string_offset)?;
         let remaining = self.size.checked_sub(string_offset)?;
-        read_dynamic_digest(file, file_offset, remaining)
+        read_dynamic_digest(file, file_offset..file_offset.checked_add(remaining)?)
     }
 }
 
-fn virtual_to_offset(address: u64, size: u64, segments: &[LoadSegment]) -> Option<u64> {
+fn virtual_to_offset(addresses: Range<u64>, segments: &[LoadSegment]) -> Option<u64> {
     segments.iter().find_map(|segment| {
-        let relative = address.checked_sub(segment.virtual_address)?;
-        if size <= segment.file_size.checked_sub(relative)? {
+        let relative = addresses.start.checked_sub(segment.virtual_address)?;
+        let end = addresses.end.checked_sub(segment.virtual_address)?;
+        if end <= segment.file_size {
             segment.offset.checked_add(relative)
         } else {
             None
@@ -272,8 +274,9 @@ fn virtual_to_offset(address: u64, size: u64, segments: &[LoadSegment]) -> Optio
     })
 }
 
-fn read_dynamic_digest(file: &mut File, offset: u64, max_len: u64) -> Option<Option<[u8; 32]>> {
-    file.seek(SeekFrom::Start(offset)).ok()?;
+fn read_dynamic_digest(file: &mut File, bytes: Range<u64>) -> Option<Option<[u8; 32]>> {
+    let max_len = bytes.end.checked_sub(bytes.start)?;
+    file.seek(SeekFrom::Start(bytes.start)).ok()?;
     let mut digest = Sha256::new();
     let mut remaining = max_len;
     let mut chunk = [0_u8; 8192];
@@ -370,7 +373,7 @@ mod tests {
             ));
         std::fs::write(&path, &bytes).expect("long string fixture should write");
         let mut file = std::fs::File::open(&path).expect("long string fixture should open");
-        let value = read_dynamic_digest(&mut file, 0, 302);
+        let value = read_dynamic_digest(&mut file, 0..302);
         let _ = std::fs::remove_file(&path);
         assert_eq!(value, Some(Some(Sha256::digest(&bytes[..301]).into())));
     }

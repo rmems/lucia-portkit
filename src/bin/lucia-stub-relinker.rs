@@ -138,12 +138,14 @@ fn write_module_outputs(
     output: &std::path::Path,
 ) -> std::io::Result<()> {
     if env::var_os("LUCIA_STUB_OMIT_MODULE_OUTPUT").is_some()
-        || args.len() < 2
         || args.iter().any(|arg| arg == "--skip-sce-module")
     {
         return Ok(());
     }
-    let input = PathBuf::from(&args[args.len() - 2]);
+    let [.., input, _] = args else {
+        return Ok(());
+    };
+    let input = PathBuf::from(input);
     let (Some(input_directory), Some(output_directory)) = (input.parent(), output.parent()) else {
         return Ok(());
     };
