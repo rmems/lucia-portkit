@@ -141,8 +141,7 @@ fn assess_failed_version_status(
         prepared,
         status,
         assessment,
-        "backend_version_check_failed",
-        "backend --version",
+        ("backend_version_check_failed", "backend --version"),
     );
 }
 
@@ -150,8 +149,7 @@ fn assess_failed_backend_status(
     prepared: &PreparedConversion,
     status: ExitStatus,
     assessment: &mut ConversionAssessment,
-    failure_kind: &str,
-    process_description: &str,
+    (failure_kind, process_description): (&str, &str),
 ) {
     let stderr_prefix = read_log_prefix(&prepared.stderr_path).unwrap_or_default();
     assessment.fail(
@@ -271,8 +269,7 @@ fn assess_completed_conversion(
         prepared,
         status,
         assessment,
-        "backend_exit_nonzero",
-        "backend",
+        ("backend_exit_nonzero", "backend"),
     );
 }
 

@@ -917,9 +917,10 @@ fn transient_module_added_and_removed_during_conversion_fails_closed() {
     let input = copy_multi_module_fixture(&test_dir);
     let module_dir = multi_module_dir(&input);
     let source = module_dir.join("lucia-module.prx");
-    let target = module_dir.join("transient-module.prx");
     let work_dir = work_dir(&test_dir);
-    let lock = lock_path(&work_dir);
+    let stage = work_dir.join(".conversion-inputs");
+    let target = stage.join("sce_module/transient-module.prx");
+    let lock = stage.join("lucia-module-root.elf");
     let copier = copy_module_after_lock(source, target, lock);
     let output = run_convert(
         &input,
@@ -979,4 +980,32 @@ fn module_added_during_conversion_fails_closed() {
             .join("late-module.prx.guest.prx")
             .exists()
     );
+}
+
+#[test]
+fn backend_uses_verified_copy_when_original_module_is_replaced_and_restored() {
+    let test_dir = TestDir::new("conversion", "transient module substitution");
+    let input = copy_multi_module_fixture(&test_dir);
+    let original = multi_module_dir(&input).join("lucia-module.prx");
+    let expected = fs::read(&original).unwrap();
+    let work = work_dir(&test_dir);
+    let stage = work.join(".conversion-inputs");
+    let staged_module = stage.join("sce_module/lucia-module.prx");
+    let child = spawn_convert(&input, &work, &[("LUCIA_STUB_SLEEP_MS", "1500")]);
+
+    for _ in 0..200 {
+        if stage.join("lucia-module-root.elf").exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read(&staged_module).unwrap(), expected);
+    fs::write(&original, b"temporary replacement").unwrap();
+    let observed = fs::read(&staged_module);
+    fs::write(&original, &expected).unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(observed.unwrap(), expected);
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert!(!stage.exists());
 }

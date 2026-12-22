@@ -8,6 +8,7 @@ use crate::module_layout::{PreparedModule, discover_module_inputs, module_output
 use crate::validate::validate_paths;
 mod backend;
 mod manifest;
+mod staging;
 
 use manifest::ConversionManifest;
 use serde::Serialize;
@@ -57,7 +58,7 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
 
 fn convert_prepared(
     options: &ConvertOptions,
-    prepared: PreparedConversion,
+    mut prepared: PreparedConversion,
 ) -> Result<ConversionOutcome, String> {
     let started = Instant::now();
 
@@ -96,6 +97,7 @@ fn convert_prepared(
     }
     let preserve_module_outputs = result.as_ref().is_ok_and(|outcome| outcome.success);
     let mut result = result;
+    drop(prepared.staged_inputs.take());
     if let Err(cleanup_error) = cleanup_conversion_artifacts(&prepared, preserve_module_outputs) {
         report_cleanup_failure(&mut result, &cleanup_error);
     }
@@ -191,6 +193,7 @@ struct PreparedConversion {
     input_hash: String,
     backend_hash: String,
     conversion_args: Vec<OsString>,
+    staged_inputs: Option<staging::StagedInputs>,
     modules: Vec<PreparedModule>,
 }
 
@@ -223,6 +226,12 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
     }
     reject_preexisting_module_outputs(&validated.work_dir_path)?;
     verify_publication_support(&paths, &stem)?;
+    let staged_inputs = staging::StagedInputs::prepare(
+        &validated.work_dir_path,
+        &validated.input_path,
+        &input_hash,
+        &modules,
+    )?;
     create_conversion_logs(&paths)?;
 
     let mut conversion_args = vec![OsString::from("--windows")];
@@ -231,7 +240,13 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
     }
     conversion_args.extend([
         OsString::from("--no-patches"),
-        validated.input_path.clone().into_os_string(),
+        staged_inputs
+            .as_ref()
+            .map_or(validated.input_path.as_path(), |staged| {
+                staged.input.as_path()
+            })
+            .as_os_str()
+            .to_owned(),
         paths.partial_output.clone().into_os_string(),
     ]);
 
@@ -250,6 +265,7 @@ fn prepare_conversion(options: &ConvertOptions) -> Result<PreparedConversion, St
         input_hash,
         backend_hash,
         conversion_args,
+        staged_inputs,
         modules,
     })
 }
