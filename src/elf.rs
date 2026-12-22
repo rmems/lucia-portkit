@@ -353,19 +353,9 @@ mod tests {
         let program_header = 64;
         let memsz = program_header + 40;
         bytes[memsz..memsz + 8].copy_from_slice(&0x180_u64.to_le_bytes());
-        let path = std::env::temp_dir().join(format!(
-            "lucia-elf-filesz-{}-{}.prx",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock must be after Unix epoch")
-                .as_nanos()
-        ));
-        std::fs::write(&path, bytes).expect("patched fixture should write");
-        let mut file = std::fs::File::open(&path).expect("patched fixture should open");
+        let mut file = tempfile::tempfile().expect("create a scratch ELF");
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
         let layout = elf_layout(&mut file).expect("fixture layout should parse");
-        drop(file);
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(layout.load_segments[0].file_size, 0x100);
     }
 
@@ -374,15 +364,9 @@ mod tests {
         let mut bytes = vec![b'a'; 300];
         bytes.push(0xff);
         bytes.push(0);
-        let path = std::env::temp_dir().join(format!(
-            "lucia-long-dynamic-string-{}.bin",
-            std::process::id()
-        ));
-        std::fs::write(&path, &bytes).expect("long string fixture should write");
-        let mut file = std::fs::File::open(&path).expect("long string fixture should open");
+        let mut file = tempfile::tempfile().expect("create a scratch string table");
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
         let value = read_dynamic_digest(&mut file, 0..302);
-        drop(file);
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(value, Some(Some(Sha256::digest(&bytes[..301]).into())));
     }
 
