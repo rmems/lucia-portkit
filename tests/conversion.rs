@@ -916,6 +916,13 @@ fn rollback_scan_failure_is_reported_and_lock_is_retained() {
     let manifest = module_manifest(&run.work_dir);
     assert_eq!(manifest["result"]["failure_kind"], "module_output_missing");
     assert!(lock_path(&run.work_dir).exists());
+    let manifest = module_manifest(&run.work_dir);
+    assert!(
+        manifest["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rollback incomplete")
+    );
 }
 
 #[test]
@@ -1003,6 +1010,16 @@ fn module_added_during_conversion_fails_closed() {
     );
 }
 
+fn wait_for_path(path: &Path) {
+    for _ in 0..300 {
+        if path.exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {}", path.display());
+}
+
 #[test]
 fn backend_uses_verified_copy_when_original_module_is_replaced_and_restored() {
     let test_dir = TestDir::new("conversion", "transient module substitution");
@@ -1011,19 +1028,16 @@ fn backend_uses_verified_copy_when_original_module_is_replaced_and_restored() {
     let expected = fs::read(&original).unwrap();
     let work = work_dir(&test_dir);
     let stage = work.join(".conversion-inputs");
-    let staged_module = stage.join("sce_module/lucia-module.prx");
-    let child = spawn_convert(&input, &work, &[("LUCIA_STUB_SLEEP_MS", "1500")]);
+    let observed_path = work.join("module-observed");
+    let child = spawn_convert(&input, &work, &[("LUCIA_STUB_OBSERVE_MODULE", "1")]);
 
-    for _ in 0..200 {
-        if stage.join("lucia-module-root.elf").exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(fs::read(&staged_module).unwrap(), expected);
+    wait_for_path(&stage.join("lucia-module-root.elf"));
     fs::write(&original, b"temporary replacement").unwrap();
-    let observed = fs::read(&staged_module);
+    fs::write(work.join("module-replaced"), []).unwrap();
+    wait_for_path(&observed_path);
+    let observed = fs::read(observed_path);
     fs::write(&original, &expected).unwrap();
+    fs::write(work.join("module-restored"), []).unwrap();
 
     let output = child.wait_with_output().unwrap();
     assert_eq!(observed.unwrap(), expected);

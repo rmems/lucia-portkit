@@ -58,7 +58,7 @@ pub fn convert(options: &ConvertOptions) -> Result<ConversionOutcome, String> {
 
 fn convert_prepared(
     options: &ConvertOptions,
-    mut prepared: PreparedConversion,
+    prepared: PreparedConversion,
 ) -> Result<ConversionOutcome, String> {
     let started = Instant::now();
 
@@ -78,11 +78,26 @@ fn convert_prepared(
     let output_inspection = inspect_artifact(&prepared.output_path);
     assessment.elapsed_ms = elapsed_millis(started.elapsed());
     assessment.success = assessment.failure_kind.is_none();
-    let success = assessment.success;
     let artifact_evidence = ConversionArtifactEvidence {
         output: output_inspection,
         modules: module_output_inspections,
     };
+    finalize_conversion(
+        options,
+        prepared,
+        assessment,
+        (artifact_evidence, conversion_attempted),
+    )
+}
+
+fn finalize_conversion(
+    options: &ConvertOptions,
+    mut prepared: PreparedConversion,
+    mut assessment: ConversionAssessment,
+    (artifact_evidence, conversion_attempted): (ConversionArtifactEvidence, bool),
+) -> Result<ConversionOutcome, String> {
+    let success = assessment.success;
+    let rollback_error = rollback_failed_modules(&prepared, conversion_attempted, &mut assessment);
     let manifest =
         manifest::build_conversion_manifest(options, &prepared, &assessment, artifact_evidence);
     let result =
@@ -96,14 +111,38 @@ fn convert_prepared(
     if result.is_err() && success {
         let _ = fs::remove_file(&prepared.output_path);
     }
-    let preserve_module_outputs =
-        !conversion_attempted || result.as_ref().is_ok_and(|outcome| outcome.success);
     let mut result = result;
     drop(prepared.staged_inputs.take());
+    if let Some(error) = rollback_error {
+        remove_partial_output(&prepared);
+        if result.is_err() {
+            report_cleanup_failure(&mut result, &error);
+        }
+        return result;
+    }
+    let preserve_module_outputs = !success || result.is_ok();
     if let Err(cleanup_error) = cleanup_conversion_artifacts(&prepared, preserve_module_outputs) {
         report_cleanup_failure(&mut result, &cleanup_error);
     }
     result
+}
+
+fn rollback_failed_modules(
+    prepared: &PreparedConversion,
+    conversion_attempted: bool,
+    assessment: &mut ConversionAssessment,
+) -> Option<String> {
+    if assessment.success || !conversion_attempted {
+        return None;
+    }
+    if let Err(error) = cleanup_module_outputs(prepared, false) {
+        let warning = rollback_warning(&error);
+        let message = assessment.message.get_or_insert_with(String::new);
+        message.push_str("; ");
+        message.push_str(&warning);
+        return Some(error);
+    }
+    None
 }
 
 fn assess_conversion_artifacts(
@@ -128,14 +167,18 @@ fn cleanup_conversion_artifacts(
     prepared: &PreparedConversion,
     preserve_module_outputs: bool,
 ) -> Result<(), String> {
-    if artifact_entry_exists(&prepared.partial_output_path).unwrap_or(false) {
-        let _ = fs::remove_file(&prepared.partial_output_path);
-    }
+    remove_partial_output(prepared);
     let module_cleanup = cleanup_module_outputs(prepared, preserve_module_outputs);
     if module_cleanup.is_ok() {
         let _ = fs::remove_file(&prepared.lock_path);
     }
     module_cleanup
+}
+
+fn remove_partial_output(prepared: &PreparedConversion) {
+    if artifact_entry_exists(&prepared.partial_output_path).unwrap_or(false) {
+        let _ = fs::remove_file(&prepared.partial_output_path);
+    }
 }
 
 fn cleanup_module_outputs(
@@ -163,10 +206,12 @@ fn cleanup_module_outputs(
     }
 }
 
+fn rollback_warning(error: &str) -> String {
+    format!("rollback incomplete: {error}; conversion lock was retained for manual inspection")
+}
+
 fn report_cleanup_failure(result: &mut Result<ConversionOutcome, String>, cleanup_error: &str) {
-    let warning = format!(
-        "rollback incomplete: {cleanup_error}; conversion lock was retained for manual inspection"
-    );
+    let warning = rollback_warning(cleanup_error);
     match result {
         Err(error) => {
             error.push_str("; ");

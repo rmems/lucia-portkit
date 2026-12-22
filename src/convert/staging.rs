@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{PreparedModule, sha256_file};
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 pub(super) struct StagedInputs {
     directory: PathBuf,
@@ -48,8 +48,13 @@ impl Drop for StagedInputs {
 }
 
 fn copy_verified(source: &Path, destination: &Path, expected_hash: &str) -> Result<(), String> {
-    fs::copy(source, destination)
-        .map_err(|error| format!("cannot stage '{}': {error}", source.display()))?;
+    copy_new(source, destination).map_err(|error| {
+        format!(
+            "cannot stage '{}' at '{}': {error}",
+            source.display(),
+            destination.display()
+        )
+    })?;
     let actual = sha256_file(destination)
         .map_err(|error| format!("cannot hash staged '{}': {error}", destination.display()))?;
     if actual != expected_hash {
@@ -58,5 +63,12 @@ fn copy_verified(source: &Path, destination: &Path, expected_hash: &str) -> Resu
             source.display()
         ));
     }
+    Ok(())
+}
+
+fn copy_new(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut source = fs::File::open(source)?;
+    let mut destination = fs::File::create_new(destination)?;
+    io::copy(&mut source, &mut destination)?;
     Ok(())
 }

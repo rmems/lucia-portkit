@@ -133,6 +133,7 @@ fn write_module_outputs(
     let input = PathBuf::from(input);
     let output_directory = output.parent().expect("stub output has a directory");
     wait_for_test_module()?;
+    observe_test_module(&input, output_directory)?;
     write_discovered_modules(&input, output_directory)
 }
 
@@ -151,8 +152,23 @@ fn wait_for_test_module() -> io::Result<()> {
     let Some(path) = env::var_os("LUCIA_STUB_WAIT_FOR_MODULE") else {
         return Ok(());
     };
-    let path = Path::new(&path);
-    for _ in 0..200 {
+    wait_for_test_file(Path::new(&path))
+}
+
+fn observe_test_module(input: &Path, output_directory: &Path) -> io::Result<()> {
+    if env::var_os("LUCIA_STUB_OBSERVE_MODULE").is_none() {
+        return Ok(());
+    }
+    wait_for_test_file(&output_directory.join("module-replaced"))?;
+    let module = input.with_file_name("sce_module").join("lucia-module.prx");
+    let temporary = output_directory.join("module-observed.pending");
+    fs::copy(module, &temporary)?;
+    fs::rename(temporary, output_directory.join("module-observed"))?;
+    wait_for_test_file(&output_directory.join("module-restored"))
+}
+
+fn wait_for_test_file(path: &Path) -> io::Result<()> {
+    for _ in 0..400 {
         if path.is_file() {
             return Ok(());
         }
