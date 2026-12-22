@@ -131,14 +131,14 @@ fn write_module_outputs(
         return Ok(());
     };
     let input = PathBuf::from(input);
-    let Some(output_directory) = output.parent() else {
-        return Ok(());
-    };
-    if let Some(path) = env::var_os("LUCIA_STUB_WAIT_FOR_MODULE") {
-        wait_for_module(Path::new(&path))?;
-    }
+    let output_directory = output.parent().expect("stub output has a directory");
+    wait_for_test_module()?;
+    write_discovered_modules(&input, output_directory)
+}
+
+fn write_discovered_modules(input: &Path, output_directory: &Path) -> io::Result<()> {
     let include_backups = env::var_os("LUCIA_STUB_CONVERT_BACKUP_MODULES").is_some();
-    for target in lucia_portkit::fixture_module_outputs(&input, output_directory, include_backups)
+    for target in lucia_portkit::fixture_module_outputs(input, output_directory, include_backups)
         .map_err(io::Error::other)?
     {
         fs::create_dir_all(target.parent().expect("module output should have a parent"))?;
@@ -147,7 +147,11 @@ fn write_module_outputs(
     Ok(())
 }
 
-fn wait_for_module(path: &Path) -> io::Result<()> {
+fn wait_for_test_module() -> io::Result<()> {
+    let Some(path) = env::var_os("LUCIA_STUB_WAIT_FOR_MODULE") else {
+        return Ok(());
+    };
+    let path = Path::new(&path);
     for _ in 0..200 {
         if path.is_file() {
             return Ok(());

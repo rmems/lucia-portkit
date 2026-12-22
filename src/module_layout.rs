@@ -179,6 +179,15 @@ fn inspect_module_candidate(
     {
         return Ok(None);
     }
+    record_module_candidate(input, input_path, file_name, metadata)
+}
+
+fn record_module_candidate(
+    input: &Path,
+    input_path: PathBuf,
+    file_name: OsString,
+    metadata: fs::Metadata,
+) -> Result<Option<ModuleCandidate>, String> {
     if same_file::is_same_file(input, &input_path).map_err(|error| {
         format!(
             "failed to compare module '{}': {error}",
