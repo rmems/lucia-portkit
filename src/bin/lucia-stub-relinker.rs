@@ -87,12 +87,8 @@ fn write_conversion_output(args: &[std::ffi::OsString]) -> Option<i32> {
         eprintln!("stub backend failed to write module output: {error}");
         return Some(2);
     }
-    if let Err(error) = replace_module_output_directory_if_requested(&output) {
-        eprintln!("stub backend failed to replace module output directory: {error}");
-        return Some(2);
-    }
-    if let Err(error) = replace_module_output_file_if_requested(&output) {
-        eprintln!("stub backend failed to replace module output file: {error}");
+    if let Err(error) = inject_module_output_fault(&output) {
+        eprintln!("stub backend failed to inject a module output fault: {error}");
         return Some(2);
     }
     if let Err(error) = fs::write(&output, b"lucia stub converted artifact\n") {
@@ -108,29 +104,18 @@ fn write_conversion_output(args: &[std::ffi::OsString]) -> Option<i32> {
     create_manifest_collision_if_requested(&output)
 }
 
-fn replace_module_output_directory_if_requested(output: &std::path::Path) -> std::io::Result<()> {
-    if env::var_os("LUCIA_STUB_REPLACE_MODULE_OUTPUT_DIRECTORY").is_none() {
-        return Ok(());
+fn inject_module_output_fault(output: &Path) -> io::Result<()> {
+    let directory = output.with_file_name("app0").join("sce_module");
+    if env::var_os("LUCIA_STUB_REPLACE_MODULE_OUTPUT_DIRECTORY").is_some() {
+        fs::remove_dir_all(&directory)?;
+        fs::write(&directory, b"scan blocked")?;
     }
-    let directory = output
-        .parent()
-        .expect("stub output should have a parent")
-        .join("app0")
-        .join("sce_module");
-    fs::remove_dir_all(&directory)?;
-    fs::write(directory, b"scan blocked")
-}
-
-fn replace_module_output_file_if_requested(output: &std::path::Path) -> std::io::Result<()> {
-    if env::var_os("LUCIA_STUB_MODULE_OUTPUT_IS_DIRECTORY").is_none() {
-        return Ok(());
+    if env::var_os("LUCIA_STUB_MODULE_OUTPUT_IS_DIRECTORY").is_some() {
+        let path = directory.join("lucia-module.prx.guest.prx");
+        fs::remove_file(&path)?;
+        fs::create_dir(path)?;
     }
-    let path = output
-        .parent()
-        .expect("stub output should have a parent")
-        .join("app0/sce_module/lucia-module.prx.guest.prx");
-    fs::remove_file(&path)?;
-    fs::create_dir(path)
+    Ok(())
 }
 
 fn write_module_outputs(
