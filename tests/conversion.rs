@@ -149,7 +149,13 @@ fn copy_module_after_stage(
             thread::sleep(Duration::from_millis(10));
         }
         assert!(staged_root.exists(), "staged executable should be present");
-        fs::copy(source, target).expect("late module should copy");
+        let temporary = target
+            .parent()
+            .and_then(Path::parent)
+            .expect("module has a bundle root")
+            .join("pending-test-module");
+        fs::copy(source, &temporary).expect("late module should copy");
+        fs::rename(temporary, target).expect("complete late module should publish");
     })
 }
 
