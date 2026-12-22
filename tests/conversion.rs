@@ -136,19 +136,19 @@ fn manifest_json(work_dir: &Path) -> Value {
     .expect("manifest should be valid JSON")
 }
 
-fn copy_module_after_lock(
+fn copy_module_after_stage(
     source: PathBuf,
     target: PathBuf,
-    lock: PathBuf,
+    staged_root: PathBuf,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         for _ in 0..200 {
-            if lock.exists() {
+            if staged_root.exists() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(lock.exists(), "conversion lock should be created");
+        assert!(staged_root.exists(), "staged executable should be present");
         fs::copy(source, target).expect("late module should copy");
     })
 }
@@ -632,7 +632,7 @@ fn assert_module_output(module: &Value) {
     let path = module["output"]["path"]
         .as_str()
         .expect("module output path");
-    assert!(path.ends_with(r"app0\sce_module\lucia-module.prx.guest.prx"));
+    assert!(Path::new(path).ends_with("app0/sce_module/lucia-module.prx.guest.prx"));
 }
 
 #[test]
@@ -681,10 +681,12 @@ fn elf_module_without_prx_extension_is_discovered() {
             .ends_with("lucia-module.sprx")
     );
     assert!(
-        module["output"]["path"]
-            .as_str()
-            .expect("module output path")
-            .ends_with(r"app0\sce_module\lucia-module.sprx.guest.prx")
+        Path::new(
+            module["output"]["path"]
+                .as_str()
+                .expect("module output path")
+        )
+        .ends_with("app0/sce_module/lucia-module.sprx.guest.prx")
     );
 }
 
@@ -921,7 +923,7 @@ fn transient_module_added_and_removed_during_conversion_fails_closed() {
     let stage = work_dir.join(".conversion-inputs");
     let target = stage.join("sce_module/transient-module.prx");
     let lock = stage.join("lucia-module-root.elf");
-    let copier = copy_module_after_lock(source, target, lock);
+    let copier = copy_module_after_stage(source, target, lock);
     let output = run_convert(
         &input,
         &work_dir,
@@ -959,8 +961,8 @@ fn module_added_during_conversion_fails_closed() {
     let source = module_dir.join("lucia-module.prx");
     let target = module_dir.join("late-module.prx");
     let work_dir = work_dir(&test_dir);
-    let lock = lock_path(&work_dir);
-    let copier = copy_module_after_lock(source, target, lock);
+    let staged_root = work_dir.join(".conversion-inputs/lucia-module-root.elf");
+    let copier = copy_module_after_stage(source, target, staged_root);
     let output = run_convert(&input, &work_dir, &[("LUCIA_STUB_SLEEP_MS", "500")]);
     copier.join().expect("late module copier should finish");
     assert_failed_process(
@@ -1008,4 +1010,52 @@ fn backend_uses_verified_copy_when_original_module_is_replaced_and_restored() {
     assert_eq!(observed.unwrap(), expected);
     assert!(output.status.success(), "{}", stderr_text(&output));
     assert!(!stage.exists());
+}
+
+#[test]
+fn sce_string_table_soname_identifies_backup_copy() {
+    let manifest = backup_module_manifest("SCE string table backup module", &[], |directory| {
+        let path = directory.join("lucia-module.prx");
+        let mut bytes = fs::read(&path).unwrap();
+
+        // Add a fourth program header covering the string table at file offset 0x800.
+        bytes[56..58].copy_from_slice(&4_u16.to_le_bytes());
+        let header = 64 + 3 * 56;
+        bytes[header..header + 4].copy_from_slice(&0x61000000_u32.to_le_bytes());
+        bytes[header + 8..header + 16].copy_from_slice(&0x800_u64.to_le_bytes());
+        bytes[header + 32..header + 40].copy_from_slice(&38_u64.to_le_bytes());
+
+        // Replace the fixture's first two dynamic entries with SCE-relative tags.
+        bytes[0x600..0x608].copy_from_slice(&0x61000035_u64.to_le_bytes());
+        bytes[0x608..0x610].copy_from_slice(&0_u64.to_le_bytes());
+        bytes[0x610..0x618].copy_from_slice(&0x61000037_u64.to_le_bytes());
+        fs::write(path, bytes).unwrap();
+    });
+    assert_backup_module_without_output(&manifest);
+}
+
+#[test]
+fn conflicting_module_directory_aliases_fail_before_backend_execution() {
+    let test_dir = TestDir::new("conversion", "conflicting module directory aliases");
+    let input = copy_multi_module_fixture(&test_dir);
+    let work = work_dir(&test_dir);
+    let plural = input.parent().unwrap().join("sce_modules");
+    fs::create_dir(&plural).unwrap();
+    fs::copy(
+        multi_module_dir(&input).join("lucia-module.prx"),
+        plural.join("module.prx"),
+    )
+    .unwrap();
+
+    let output = run_convert(&input, &work, &[]);
+    assert_failed_process(
+        &output,
+        "sce_module and sce_modules both contain ELF modules",
+    );
+    assert!(!work.join(".conversion-inputs").exists());
+    assert!(
+        !work
+            .join("lucia-module-root.conversion.stdout.txt")
+            .exists()
+    );
 }

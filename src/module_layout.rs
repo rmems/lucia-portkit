@@ -41,6 +41,15 @@ pub(crate) fn discover_module_inputs(
             work_dir,
         )?);
     }
+    if modules
+        .iter()
+        .any(|module| module.source_directory == "sce_module")
+        && modules
+            .iter()
+            .any(|module| module.source_directory == "sce_modules")
+    {
+        return Err("sce_module and sce_modules both contain ELF modules; use one alias".into());
+    }
     Ok(modules)
 }
 
@@ -191,7 +200,7 @@ fn is_backup_copy(candidate: &ModuleCandidate, candidates: &[ModuleCandidate]) -
 
 fn same_module_identity(left: &ElfModuleIdentity, right: &ElfModuleIdentity) -> bool {
     match (&left.soname, &right.soname) {
-        (Some(left), Some(right)) => !left.is_empty() && left == right,
+        (Some(left), Some(right)) => left == right,
         _ => false,
     }
 }

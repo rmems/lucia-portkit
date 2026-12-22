@@ -137,7 +137,10 @@ fn write_module_outputs(
     args: &[std::ffi::OsString],
     output: &std::path::Path,
 ) -> std::io::Result<()> {
-    if env::var_os("LUCIA_STUB_OMIT_MODULE_OUTPUT").is_some() || args.len() < 2 {
+    if env::var_os("LUCIA_STUB_OMIT_MODULE_OUTPUT").is_some()
+        || args.len() < 2
+        || args.iter().any(|arg| arg == "--skip-sce-module")
+    {
         return Ok(());
     }
     let input = PathBuf::from(&args[args.len() - 2]);
@@ -160,7 +163,10 @@ fn write_module_directory(
         return Ok(());
     }
     for entry in fs::read_dir(directory)? {
-        write_module_output(&entry?, output_directory, directory_name)?;
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            write_module_output(&entry, output_directory, directory_name)?;
+        }
     }
     Ok(())
 }

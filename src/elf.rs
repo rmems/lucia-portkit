@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -10,6 +11,9 @@ const MAX_PROGRAM_HEADERS: u16 = 1024;
 const MAX_DYNAMIC_ENTRIES: u64 = 4096;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_SCE_DYNLIBDATA: u32 = 0x61000000;
+const DT_SCE_STRTAB: u64 = 0x61000035;
+const DT_SCE_STRSZ: u64 = 0x61000037;
 const DT_STRTAB: u64 = 5;
 const DT_STRSZ: u64 = 10;
 const DT_SONAME: u64 = 14;
@@ -24,6 +28,7 @@ struct ElfLayout {
     load_segments: Vec<LoadSegment>,
     dynamic_offset: u64,
     dynamic_size: u64,
+    sce_data: Option<(u64, u64)>,
 }
 
 struct ProgramHeaderLayout {
@@ -40,9 +45,14 @@ struct ProgramHeaderInfo {
 }
 
 struct DynamicStringReferences {
-    string_table_address: u64,
+    string_table_location: StringTableLocation,
     string_table_size: u64,
     soname_offset: Option<u64>,
+}
+
+enum StringTableLocation {
+    Virtual(u64),
+    SceRelative(u64),
 }
 
 struct DynamicStringTable {
@@ -62,12 +72,14 @@ struct ByteOffset(usize);
 struct DynamicStringReferencesBuilder {
     string_table_address: Option<u64>,
     string_table_size: Option<u64>,
+    sce_string_table_offset: Option<u64>,
+    sce_string_table_size: Option<u64>,
     soname_offset: Option<u64>,
 }
 
 #[derive(Default)]
 pub(crate) struct ElfModuleIdentity {
-    pub(crate) soname: Option<Vec<u8>>,
+    pub(crate) soname: Option<[u8; 32]>,
 }
 
 pub(crate) fn is_elf_file(path: &Path) -> io::Result<bool> {
@@ -84,22 +96,32 @@ pub(crate) fn elf_module_identity(path: &Path) -> Option<ElfModuleIdentity> {
     let mut file = File::open(path).ok()?;
     let layout = elf_layout(&mut file)?;
     let references = dynamic_string_references(&mut file, &layout)?;
-    let string_table = DynamicStringTable {
-        file_offset: virtual_to_offset(references.string_table_address, &layout.load_segments)?,
-        size: references.string_table_size,
+    let soname = match references.soname_offset {
+        Some(offset) => {
+            let table = references.resolve_table(&layout)?;
+            table.read_digest(&mut file, offset)?
+        }
+        None => None,
     };
-    let soname = read_optional_soname(&mut file, &string_table, &references)?;
     Some(ElfModuleIdentity { soname })
 }
 
-fn read_optional_soname(
-    file: &mut File,
-    string_table: &DynamicStringTable,
-    references: &DynamicStringReferences,
-) -> Option<Option<Vec<u8>>> {
-    match references.soname_offset {
-        Some(offset) => string_table.read_bytes(file, offset).map(Some),
-        None => Some(None),
+impl DynamicStringReferences {
+    fn resolve_table(&self, layout: &ElfLayout) -> Option<DynamicStringTable> {
+        let size = self.string_table_size;
+        let file_offset = match self.string_table_location {
+            StringTableLocation::Virtual(address) => {
+                virtual_to_offset(address, size, &layout.load_segments)?
+            }
+            StringTableLocation::SceRelative(relative) => {
+                let (offset, length) = layout.sce_data?;
+                if size > length.checked_sub(relative)? {
+                    return None;
+                }
+                offset.checked_add(relative)?
+            }
+        };
+        Some(DynamicStringTable { file_offset, size })
     }
 }
 
@@ -108,15 +130,26 @@ fn elf_layout(file: &mut File) -> Option<ElfLayout> {
     let header_layout = program_header_layout(&header)?;
     let mut load_segments = Vec::new();
     let mut dynamic = None;
+    let mut sce_data = None;
     for index in 0..header_layout.count {
         let program_header = read_program_header(file, &header_layout, index)?;
-        collect_program_header(program_header, &mut load_segments, &mut dynamic);
+        match program_header.kind {
+            PT_LOAD => load_segments.push(LoadSegment {
+                offset: program_header.offset,
+                virtual_address: program_header.virtual_address,
+                file_size: program_header.file_size,
+            }),
+            PT_DYNAMIC => dynamic = Some((program_header.offset, program_header.file_size)),
+            PT_SCE_DYNLIBDATA => sce_data = Some((program_header.offset, program_header.file_size)),
+            _ => {}
+        }
     }
     let (dynamic_offset, dynamic_size) = dynamic?;
     Some(ElfLayout {
         load_segments,
         dynamic_offset,
         dynamic_size,
+        sce_data,
     })
 }
 
@@ -163,22 +196,6 @@ fn read_program_header(
     })
 }
 
-fn collect_program_header(
-    program_header: ProgramHeaderInfo,
-    load_segments: &mut Vec<LoadSegment>,
-    dynamic: &mut Option<(u64, u64)>,
-) {
-    match program_header.kind {
-        PT_LOAD => load_segments.push(LoadSegment {
-            offset: program_header.offset,
-            virtual_address: program_header.virtual_address,
-            file_size: program_header.file_size,
-        }),
-        PT_DYNAMIC => *dynamic = Some((program_header.offset, program_header.file_size)),
-        _ => {}
-    }
-}
-
 fn dynamic_string_references(
     file: &mut File,
     layout: &ElfLayout,
@@ -210,32 +227,44 @@ impl DynamicStringReferencesBuilder {
         match entry.tag {
             DT_STRTAB => self.string_table_address = Some(entry.value),
             DT_STRSZ => self.string_table_size = Some(entry.value),
+            DT_SCE_STRTAB => self.sce_string_table_offset = Some(entry.value),
+            DT_SCE_STRSZ => self.sce_string_table_size = Some(entry.value),
             DT_SONAME => self.soname_offset = Some(entry.value),
             _ => {}
         }
     }
 
     fn finish(self) -> Option<DynamicStringReferences> {
+        let string_table_location = match (self.string_table_address, self.sce_string_table_offset)
+        {
+            (Some(address), None) => StringTableLocation::Virtual(address),
+            (None, Some(offset)) => StringTableLocation::SceRelative(offset),
+            _ => return None,
+        };
+        let string_table_size = match (self.string_table_size, self.sce_string_table_size) {
+            (Some(size), None) | (None, Some(size)) => size,
+            _ => return None,
+        };
         Some(DynamicStringReferences {
-            string_table_address: self.string_table_address?,
-            string_table_size: self.string_table_size?,
+            string_table_location,
+            string_table_size,
             soname_offset: self.soname_offset,
         })
     }
 }
 
 impl DynamicStringTable {
-    fn read_bytes(&self, file: &mut File, string_offset: u64) -> Option<Vec<u8>> {
+    fn read_digest(&self, file: &mut File, string_offset: u64) -> Option<Option<[u8; 32]>> {
         let file_offset = self.file_offset.checked_add(string_offset)?;
         let remaining = self.size.checked_sub(string_offset)?;
-        read_dynamic_bytes(file, file_offset, remaining)
+        read_dynamic_digest(file, file_offset, remaining)
     }
 }
 
-fn virtual_to_offset(address: u64, segments: &[LoadSegment]) -> Option<u64> {
+fn virtual_to_offset(address: u64, size: u64, segments: &[LoadSegment]) -> Option<u64> {
     segments.iter().find_map(|segment| {
         let relative = address.checked_sub(segment.virtual_address)?;
-        if relative < segment.file_size {
+        if size <= segment.file_size.checked_sub(relative)? {
             segment.offset.checked_add(relative)
         } else {
             None
@@ -243,9 +272,9 @@ fn virtual_to_offset(address: u64, segments: &[LoadSegment]) -> Option<u64> {
     })
 }
 
-fn read_dynamic_bytes(file: &mut File, offset: u64, max_len: u64) -> Option<Vec<u8>> {
+fn read_dynamic_digest(file: &mut File, offset: u64, max_len: u64) -> Option<Option<[u8; 32]>> {
     file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut bytes = Vec::new();
+    let mut digest = Sha256::new();
     let mut remaining = max_len;
     let mut chunk = [0_u8; 8192];
     while remaining > 0 {
@@ -255,10 +284,12 @@ fn read_dynamic_bytes(file: &mut File, offset: u64, max_len: u64) -> Option<Vec<
             return None;
         }
         if let Some(nul_index) = chunk[..read].iter().position(|byte| *byte == 0) {
-            bytes.extend_from_slice(&chunk[..nul_index]);
-            return Some(bytes);
+            digest.update(&chunk[..nul_index]);
+            return Some(
+                (remaining != max_len || nul_index != 0).then(|| digest.finalize().into()),
+            );
         }
-        bytes.extend_from_slice(&chunk[..read]);
+        digest.update(&chunk[..read]);
         remaining -= read as u64;
     }
     None
@@ -297,7 +328,8 @@ fn read_u64(bytes: &[u8], offset: ByteOffset) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{elf_layout, elf_module_identity, is_elf_file, read_dynamic_bytes};
+    use super::{elf_layout, elf_module_identity, is_elf_file, read_dynamic_digest};
+    use sha2::{Digest, Sha256};
     use std::path::Path;
 
     #[test]
@@ -336,12 +368,11 @@ mod tests {
                 "lucia-long-dynamic-string-{}.bin",
                 std::process::id()
             ));
-        std::fs::write(&path, bytes).expect("long string fixture should write");
+        std::fs::write(&path, &bytes).expect("long string fixture should write");
         let mut file = std::fs::File::open(&path).expect("long string fixture should open");
-        let value = read_dynamic_bytes(&mut file, 0, 302);
+        let value = read_dynamic_digest(&mut file, 0, 302);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(value.as_deref().map(<[u8]>::len), Some(301));
-        assert_eq!(value.as_deref().and_then(<[u8]>::last), Some(&0xff));
+        assert_eq!(value, Some(Some(Sha256::digest(&bytes[..301]).into())));
     }
 
     #[test]
@@ -350,6 +381,9 @@ mod tests {
             .join("tests/fixtures/multi-module/sce_module/lucia-module.prx");
         assert!(is_elf_file(&module).expect("fixture should be readable"));
         let identity = elf_module_identity(&module).expect("fixture identity should parse");
-        assert_eq!(identity.soname.as_deref(), Some(&b"lucia-module.prx"[..]));
+        assert_eq!(
+            identity.soname,
+            Some(Sha256::digest(b"lucia-module.prx").into())
+        );
     }
 }
