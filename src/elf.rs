@@ -129,29 +129,39 @@ impl DynamicStringReferences {
 fn elf_layout(file: &mut File) -> Option<ElfLayout> {
     let header = read_elf_header(file)?;
     let header_layout = program_header_layout(&header)?;
-    let mut load_segments = Vec::new();
-    let mut dynamic = None;
-    let mut sce_data = None;
+    let mut segments = ProgramSegments::default();
     for index in 0..header_layout.count {
-        let program_header = read_program_header(file, &header_layout, index)?;
-        match program_header.kind {
-            PT_LOAD => load_segments.push(LoadSegment {
-                offset: program_header.offset,
-                virtual_address: program_header.virtual_address,
-                file_size: program_header.file_size,
+        segments.record(read_program_header(file, &header_layout, index)?);
+    }
+    let (dynamic_offset, dynamic_size) = segments.dynamic?;
+    Some(ElfLayout {
+        load_segments: segments.loads,
+        dynamic_offset,
+        dynamic_size,
+        sce_data: segments.sce_data,
+    })
+}
+
+#[derive(Default)]
+struct ProgramSegments {
+    loads: Vec<LoadSegment>,
+    dynamic: Option<(u64, u64)>,
+    sce_data: Option<(u64, u64)>,
+}
+
+impl ProgramSegments {
+    fn record(&mut self, header: ProgramHeaderInfo) {
+        match header.kind {
+            PT_LOAD => self.loads.push(LoadSegment {
+                offset: header.offset,
+                virtual_address: header.virtual_address,
+                file_size: header.file_size,
             }),
-            PT_DYNAMIC => dynamic = Some((program_header.offset, program_header.file_size)),
-            PT_SCE_DYNLIBDATA => sce_data = Some((program_header.offset, program_header.file_size)),
+            PT_DYNAMIC => self.dynamic = Some((header.offset, header.file_size)),
+            PT_SCE_DYNLIBDATA => self.sce_data = Some((header.offset, header.file_size)),
             _ => {}
         }
     }
-    let (dynamic_offset, dynamic_size) = dynamic?;
-    Some(ElfLayout {
-        load_segments,
-        dynamic_offset,
-        dynamic_size,
-        sce_data,
-    })
 }
 
 fn read_elf_header(file: &mut File) -> Option<[u8; ELF_HEADER_LEN]> {
